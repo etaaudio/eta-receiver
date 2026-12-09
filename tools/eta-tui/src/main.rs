@@ -122,6 +122,11 @@ impl App {
         }
     }
 
+    /// eta play is running (the sender's status has a player object).
+    fn playing(&self) -> bool {
+        self.status.as_ref().ok().and_then(|v| v.get("player")).is_some_and(|p| !p.is_null())
+    }
+
     fn open_pairing(&mut self) {
         self.pairing = Some(Pairing { peers: Err("loading".into()), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
         self.refresh_peers();
@@ -291,6 +296,11 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('i') if self.sender() => self.open_picker(),
+            // eta play's controls (bit-perfect player), when it is playing
+            KeyCode::Char(' ') if self.sender() && self.playing() => self.run("play toggle", "pause/resume"),
+            KeyCode::Char('>') | KeyCode::Char('.') if self.sender() && self.playing() => self.run("play next", "next track"),
+            KeyCode::Char('<') | KeyCode::Char(',') if self.sender() && self.playing() => self.run("play prev", "previous track"),
+            KeyCode::Char('x') if self.sender() && self.playing() => self.run("play stop", "stopped"),
             KeyCode::Char('o') if !self.sender() => self.open_outputs(),
             KeyCode::Char('b') if !self.sender() => {
                 let cur = self.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
@@ -596,6 +606,16 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
             Span::styled(if bp { "  bit-perfect" } else { "" }, Style::default().fg(Color::Green)),
         ]),
     ];
+    if let Some(pl) = get(v, &["player"]).filter(|p| !p.is_null()) {   // eta play, the bit-perfect player: what and where
+        let t = |k: &str| num(pl, &[k]).unwrap_or(0.0) as u64;
+        let paused = sget(pl, "state") == "paused";
+        link[2] = Line::from(vec![
+            Span::styled(format!("{:<12}", if paused { "paused" } else { "playing" }), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{}  ", sget(pl, "track")), Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!("{}/{}   {}:{:02} / {}:{:02}", t("index"), t("count"), t("position_s") / 60, t("position_s") % 60,
+                              t("duration_s") / 60, t("duration_s") % 60)),
+        ]);
+    }
     if get(v, &["driver"]).is_some() { // Windows: the ETA speaker driver's ring
         link.push(kv("driver", format!("level {} ms, silent {}, resyncs {}", txt(v, &["driver", "level_ms"]), txt(v, &["driver", "silent"]), txt(v, &["driver", "resyncs"]))));
     }
@@ -620,7 +640,8 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
 
-    footer(f, foot, app, "q quit  i output path  p pairing  u unpair");
+    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  i path  p pairing" } else { "q quit  i output path  p pairing  u unpair" };
+    footer(f, foot, app, keys);
 }
 
 /// A centred box over the frame.
