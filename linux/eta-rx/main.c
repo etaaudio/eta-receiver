@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -33,7 +33,8 @@ static eta_conf_kv conf[K_N] = {
     [K_FAIR] = { "fair_server_ns", "", "" },     [K_SIM_PPM] = { "sim_ppm", "", "0" },
     [K_STATE_DIR] = { "state_dir", "", "/var/lib/eta-rx" },
     [K_DNSSD] = { "dnssd", "", "on" },   /* SPEC 2.6 announcement: on or off */
-    [K_BUFFER] = { "buffer_ms", "", "50" },   /* SPEC 1.4: the buffer level, 30..500 ms */
+    [K_BUFFER] = { "buffer_ms", "", "50" },   /* SPEC 1.4: the buffer level, 10..500 ms */
+    [K_REMOTE] = { "remote_control", "", "on" },   /* SPEC 7.4: paired senders may change buffer and device */
 };
 
 static bool read_line(const char *path, char *buf, size_t cap)
@@ -150,6 +151,7 @@ int main(int argc, char **argv)
     rx.alsa_device = conf[K_ALSA].value;
     rx.ifname = conf[K_IFACE].value;
     rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;
+    rx.remote_control = strcmp(conf[K_REMOTE].value, "off") != 0;
     long bms = strtol(conf[K_BUFFER].value, NULL, 10);
     if (bms < ETA_BUFFER_MIN_MS || bms > ETA_BUFFER_MAX_MS) {
         fprintf(stderr, "eta-rx: buffer_ms must be %d..%d\n", ETA_BUFFER_MIN_MS, ETA_BUFFER_MAX_MS);

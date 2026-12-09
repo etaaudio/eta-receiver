@@ -160,6 +160,16 @@ impl App {
     }
 
     fn open_outputs(&mut self) {
+        if self.sender() {   // the receiver's devices, from its CAPS (SPEC 1.5): switched with SET
+            let items = self.status.as_ref().ok().and_then(|v| v.get("rx_outputs")).and_then(Value::as_array).cloned().unwrap_or_default();
+            if items.is_empty() {
+                self.msg = Some(("the receiver lists no devices (an older receiver, or not connected)".into(), true));
+                return;
+            }
+            let sel = items.iter().position(|i| i.get("current").and_then(Value::as_bool) == Some(true)).unwrap_or(0);
+            self.outputs = Some(Outputs { items, sel });
+            return;
+        }
         match command(&self.socket, "outputs") {
             Ok(v) => {
                 let items = v.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -240,7 +250,8 @@ impl App {
                 KeyCode::Enter => {
                     let ms = BUFFERS[sel].0;
                     self.buffer_pick = None;
-                    self.run(&format!("buffer {ms}"), &format!("buffer {ms} ms (the stream restarts at the new level)"));
+                    let cmd = if self.sender() { format!("rx buffer {ms}") } else { format!("buffer {ms}") };   // the Mac asks the receiver
+                    self.run(&cmd, &format!("buffer {ms} ms (the stream restarts at the new level)"));
                 }
                 _ => {}
             }
@@ -255,7 +266,8 @@ impl App {
                     if let Some(it) = o.items.get(o.sel) {
                         let (id, name) = (sget(it, "id"), sget(it, "name"));
                         self.outputs = None;
-                        self.run(&format!("output {id}"), &format!("output: {name}"));
+                        let cmd = if self.sender() { format!("rx output {id}") } else { format!("output {id}") };   // the Mac asks the receiver
+                        self.run(&cmd, &format!("output: {name}"));
                     }
                 }
                 _ => {}
@@ -301,8 +313,8 @@ impl App {
             KeyCode::Char('>') | KeyCode::Char('.') if self.sender() && self.playing() => self.run("play next", "next track"),
             KeyCode::Char('<') | KeyCode::Char(',') if self.sender() && self.playing() => self.run("play prev", "previous track"),
             KeyCode::Char('x') if self.sender() && self.playing() => self.run("play stop", "stopped"),
-            KeyCode::Char('o') if !self.sender() => self.open_outputs(),
-            KeyCode::Char('b') if !self.sender() => {
+            KeyCode::Char('o') => self.open_outputs(),   // the receiver's DAC: here, or from the Mac over SET
+            KeyCode::Char('b') => {
                 let cur = self.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
                 self.buffer_pick = Some(BUFFERS.iter().position(|b| b.0 >= cur).unwrap_or(1));
             }
@@ -635,12 +647,12 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
     let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
-    level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms)"), num(v, &["level_ms"]), target);
+    level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms, b to change)"), num(v, &["level_ms"]), target);
 
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
 
-    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  i path  p pairing" } else { "q quit  i output path  p pairing  u unpair" };
+    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  b buffer  o DAC  i path  p pairing" } else { "q quit  b buffer  o receiver DAC  i output path  p pairing  u unpair" };
     footer(f, foot, app, keys);
 }
 

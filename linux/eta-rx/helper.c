@@ -114,6 +114,15 @@ static rx_snap get_snap(void)
 
 /* ---- sends ---- */
 
+/* The configured device names this output: exactly, by card number, or by card name without DEV. */
+static bool output_current(const rx_output *o)
+{
+    char card[16];
+    snprintf(card, sizeof card, "hw:%d", o->card);
+    size_t l = strlen(rx.alsa_device);
+    return !strcmp(rx.alsa_device, o->id) || !strcmp(rx.alsa_device, card) || (!strncmp(o->id, rx.alsa_device, l) && o->id[l] == ',');
+}
+
 static void send_caps(const rx_addr *dst)
 {
     uint8_t v = ETA_VERSION, mp[2], st = (uint8_t)h.st, fm[ETA_CAPS_MAX * 5];
@@ -134,6 +143,22 @@ static void send_caps(const rx_addr *dst)
     uint8_t bm[2];
     eta_put16(bm, (uint16_t)atomic_load(&rx.buffer_ms));
     ADD(ETA_TAG_BUFFER_MS, bm, 2);   /* SPEC 1.4: the level senders aim for */
+    if (rx.sink == &alsa_sink) {   /* SPEC 1.5: the devices a sender may switch to with SET (at most 8, names cut to 40) */
+        rx_output o[8];
+        uint8_t e[255];
+        int k = alsa_outputs(o, 8);
+        for (int i = 0; i < k; i++) {
+            size_t il = strlen(o[i].id), nl = strlen(o[i].name);
+            if (il > 64) continue;
+            if (nl > 40) nl = 40;
+            e[0] = output_current(&o[i]);
+            e[1] = (uint8_t)il;
+            memcpy(e + 2, o[i].id, il);
+            e[2 + il] = (uint8_t)nl;
+            memcpy(e + 3 + il, o[i].name, nl);
+            ADD(ETA_TAG_OUTPUTS, e, (uint8_t)(3 + il + nl));
+        }
+    }
     send_to(dst);
 }
 
@@ -306,6 +331,9 @@ ok:
     send_to(src);
 }
 
+static const char *apply_output(const char *id);
+static const char *apply_buffer(long ms);
+
 static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
 {
     eta_ctrl_hdr ch;
@@ -363,6 +391,20 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             go(IDLE);
             if (rx.verify) h.verify_done_at = rx_mono() + 100 * MS;
         }
+        break;
+    }
+    case ETA_T_SET: {   /* SPEC 7.4: a paired sender changes our buffer level or device */
+        if (pi < 0 || !rx.remote_control) break;
+        const char *err = NULL;
+        if (t.v[ETA_TAG_BUFFER_MS] && t.n[ETA_TAG_BUFFER_MS] == 2) err = apply_buffer(eta_get16(t.v[ETA_TAG_BUFFER_MS]));
+        if (!err && t.v[ETA_TAG_OUTPUT_ID] && t.n[ETA_TAG_OUTPUT_ID] && t.n[ETA_TAG_OUTPUT_ID] < 64) {
+            char id[64];
+            memcpy(id, t.v[ETA_TAG_OUTPUT_ID], t.n[ETA_TAG_OUTPUT_ID]);
+            id[t.n[ETA_TAG_OUTPUT_ID]] = 0;
+            err = apply_output(id);
+        }
+        if (err) send_error(src, ETA_ERR_BAD_SETTING, err);
+        else send_caps(src);   /* the reply, even when nothing changed */
         break;
     }
     default:
@@ -561,12 +603,7 @@ static int build_outputs(char *o, size_t cap)
     if (rx.dac_name[0]) S(rx.dac_name); else P("null");
     P(",\"outputs\":[");
     for (int i = 0; i < k; i++) {
-        char card[16];
-        snprintf(card, sizeof card, "hw:%d", out[i].card);
-        size_t l = strlen(rx.alsa_device);
-        /* current if named exactly, by card number, or by card name without DEV (hw:CARD=E2) */
-        bool cur = !strcmp(rx.alsa_device, out[i].id) || !strcmp(rx.alsa_device, card) ||
-                   (!strncmp(out[i].id, rx.alsa_device, l) && out[i].id[l] == ',');
+        bool cur = output_current(&out[i]);
         P("%s{\"id\":", i ? "," : "");
         S(out[i].id);
         P(",\"name\":");
@@ -578,13 +615,14 @@ static int build_outputs(char *o, size_t cap)
 }
 
 /* Switch DACs: stop the stream, release the old device, probe the new one,
- * tell the sender its new formats (SPEC 7.3: CAPS whenever formats change). */
-static int switch_output(const char *id, char *o, size_t cap)
+ * tell the sender its new formats (SPEC 7.3: CAPS whenever formats change).
+ * From the status socket (`output <id>`) or a sender's SET (SPEC 7.4). NULL, or why not. */
+static const char *apply_output(const char *id)
 {
     rx_output out[16];
     int k = alsa_outputs(out, 16), i = 0;
     while (i < k && strcmp(out[i].id, id)) i++;
-    if (i == k) return ok_reply(o, cap, "unknown output (see outputs)");
+    if (i == k) return "unknown output (see outputs)";
     stop_stream();
     for (int w = 0; w < 100 && get_snap().cfg_seq != get_cfg().seq; w++) {   /* let the polling thread let go first */
         struct timespec ts = { 0, 1000000 };
@@ -601,17 +639,22 @@ static int switch_output(const char *id, char *o, size_t cap)
         go(h.caps.n ? IDLE : NO_DAC);
         caps_to_all();
     }
-    return ok_reply(o, cap, h.caps.n ? NULL : "switched; the device is busy or offers no usable format (retrying every second)");
+    if (!h.caps.n) fprintf(stderr, "eta-rx: %s is busy or offers no usable format (retrying every second)\n", id);
+    return NULL;
+}
+
+static int switch_output(const char *id, char *o, size_t cap)
+{
+    const char *err = apply_output(id);
+    return ok_reply(o, cap, err ? err : h.caps.n ? NULL : "switched; the device is busy or offers no usable format (retrying every second)");
 }
 
 /* SPEC 1.4: a new buffer level. Saved; senders hear it in CAPS; a running stream ends
  * (as T_IDLE) so the next one starts at the new level instead of drifting there slowly. */
-static int set_buffer(const char *arg, char *o, size_t cap)
+static const char *apply_buffer(long ms)
 {
-    char *end;
-    long ms = strtol(arg, &end, 10);
-    if (end == arg || *end || ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return ok_reply(o, cap, "buffer must be 10..500 ms");
-    if ((uint32_t)ms == atomic_load(&rx.buffer_ms)) return ok_reply(o, cap, NULL);
+    if (ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return "buffer must be 10..500 ms";
+    if ((uint32_t)ms == atomic_load(&rx.buffer_ms)) return NULL;
     atomic_store(&rx.buffer_ms, (uint32_t)ms);
     char v[16];
     int n = snprintf(v, sizeof v, "%ld", ms);
@@ -619,7 +662,14 @@ static int set_buffer(const char *arg, char *o, size_t cap)
     fprintf(stderr, "eta-rx: buffer level %ld ms\n", ms);
     if (h.st == STREAMING) end_stream_idle();
     if (h.paired) caps_to_all();
-    return ok_reply(o, cap, NULL);
+    return NULL;
+}
+
+static int set_buffer(const char *arg, char *o, size_t cap)
+{
+    char *end;
+    long ms = strtol(arg, &end, 10);
+    return ok_reply(o, cap, end == arg || *end ? "buffer must be 10..500 ms" : apply_buffer(ms));
 }
 
 static int handle_cmd(const char *cmd, char *o, size_t cap)
