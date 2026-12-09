@@ -192,6 +192,7 @@ extern struct rx {
     _Atomic bool quit;
     bool busy, verify;
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */
+    _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
     double sim_ppm;
     const char *alsa_device;   /* config alsa_device */
     const char *ifname;

@@ -62,6 +62,17 @@ struct Picker {
     confirm: Option<String>, // interface awaiting a y/n (Wi-Fi)
 }
 
+/// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4): a row per preset.
+const BUFFERS: [(u32, &str); 7] = [
+    (30, "lowest latency: wired, real-time kernel"),
+    (50, "default: a direct cable"),
+    (100, "a busy wired network"),
+    (150, ""),
+    (200, "Wi-Fi"),
+    (300, "weak Wi-Fi"),
+    (500, "most robust, half a second behind"),
+];
+
 /// The receiver's DAC picker: `outputs`, one row per playback device.
 struct Outputs {
     items: Vec<Value>,
@@ -85,6 +96,7 @@ struct App {
     level: VecDeque<u64>, // buffered / level ms x 10
     picker: Option<Picker>,
     outputs: Option<Outputs>,
+    buffer_pick: Option<usize>,   // receiver: the buffer level picker's selected row
     pairing: Option<Pairing>,
     unpair_confirm: bool,
     msg: Option<(String, bool)>, // text, is_error
@@ -213,6 +225,20 @@ impl App {
             }
             return false;
         }
+        if let Some(sel) = self.buffer_pick {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.buffer_pick = None,
+                KeyCode::Up | KeyCode::Char('k') => self.buffer_pick = Some(sel.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => self.buffer_pick = Some((sel + 1).min(BUFFERS.len() - 1)),
+                KeyCode::Enter => {
+                    let ms = BUFFERS[sel].0;
+                    self.buffer_pick = None;
+                    self.run(&format!("buffer {ms}"), &format!("buffer {ms} ms (the stream restarts at the new level)"));
+                }
+                _ => {}
+            }
+            return false;
+        }
         if let Some(o) = &mut self.outputs {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.outputs = None,
@@ -264,6 +290,10 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('i') if self.sender() => self.open_picker(),
             KeyCode::Char('o') if !self.sender() => self.open_outputs(),
+            KeyCode::Char('b') if !self.sender() => {
+                let cur = self.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
+                self.buffer_pick = Some(BUFFERS.iter().position(|b| b.0 >= cur).unwrap_or(1));
+            }
             KeyCode::Char('p') => self.open_pairing(),
             KeyCode::Char('u') => self.unpair_confirm = true,
             _ => {}
@@ -350,9 +380,11 @@ fn timing_span(x: Option<f64>, w: usize) -> Span<'static> {
     }
 }
 
-fn level_gauge(f: &mut Frame, area: Rect, title: &str, ms: Option<f64>) {
+/// The buffer gauge: green near the target level, on a 0 to 2x target scale.
+fn level_gauge(f: &mut Frame, area: Rect, title: &str, ms: Option<f64>, target: f64) {
+    let band = (target * 0.2).max(10.0);
     let color = match ms {
-        Some(m) if (40.0..=60.0).contains(&m) => Color::Green,
+        Some(m) if (target - band..=target + band).contains(&m) => Color::Green,
         Some(m) if m > 10.0 => Color::Yellow,
         Some(_) => Color::Red,
         None => Color::DarkGray,
@@ -361,7 +393,7 @@ fn level_gauge(f: &mut Frame, area: Rect, title: &str, ms: Option<f64>) {
         Gauge::default()
             .block(boxed(title))
             .gauge_style(Style::default().fg(color))
-            .ratio(ms.map(|m| (m / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0))
+            .ratio(ms.map(|m| (m / (2.0 * target)).clamp(0.0, 1.0)).unwrap_or(0.0))
             .label(ms.map(|m| format!("{m:.1} ms")).unwrap_or_else(|| "—".into())),
         area,
     );
@@ -401,6 +433,9 @@ fn draw(f: &mut Frame, app: &App) {
     }
     if let Some(o) = &app.outputs {
         draw_outputs(f, o);
+    }
+    if let Some(sel) = app.buffer_pick {
+        draw_buffer_pick(f, app, sel);
     }
     if let Some(p) = &app.pairing {
         draw_pairing(f, app, p);
@@ -490,12 +525,13 @@ fn draw_receiver(f: &mut Frame, app: &App, v: &Value) {
     }
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
-    level_gauge(f, gauge, "Buffer (target 50 ms)", num(v, &["stream", "buffered_ms"]));
+    let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
+    level_gauge(f, gauge, &format!("Buffer (target {target:.0} ms, b to change)"), num(v, &["stream", "buffered_ms"]), target);
 
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
 
-    footer(f, foot, app, "q quit  o output  p pairing  u unpair");
+    footer(f, foot, app, "q quit  o output  b buffer  p pairing  u unpair");
 }
 
 
@@ -576,7 +612,8 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     }
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
-    level_gauge(f, gauge, "Buffer at receiver (target 50 ms)", num(v, &["level_ms"]));
+    let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
+    level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms)"), num(v, &["level_ms"]), target);
 
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
@@ -636,6 +673,24 @@ fn draw_picker(f: &mut Frame, p: &Picker) {
     }
     let h = lines.len() as u16 + if p.confirm.is_some() { 4 } else { 2 };
     popup(f, 84, h, "Output path", lines);
+}
+
+fn draw_buffer_pick(f: &mut Frame, app: &App, sel: usize) {
+    let cur = app.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
+    let mut lines = Vec::new();
+    for (i, (ms, note)) in BUFFERS.iter().enumerate() {
+        let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {} {:>4} ms  ", if i == sel { "▶" } else { "·" }, if *ms == cur { "●" } else { "○" }, ms), base),
+            Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Bigger rides out network stalls; smaller lowers latency. The Mac reports it to apps.",
+                                       Style::default().fg(Color::DarkGray))));
+    lines.push(Line::from(Span::styled("↑↓ move   Enter set (the stream restarts at the new level)   Esc close", Style::default().fg(Color::DarkGray))));
+    let h = lines.len() as u16 + 2;
+    popup(f, 84, h, "Buffer level", lines);
 }
 
 fn draw_outputs(f: &mut Frame, o: &Outputs) {
@@ -851,6 +906,7 @@ fn main() -> std::io::Result<()> {
         level: VecDeque::new(),
         picker: None,
         outputs: None,
+        buffer_pick: None,
         pairing: None,
         unpair_confirm: false,
         msg: None,

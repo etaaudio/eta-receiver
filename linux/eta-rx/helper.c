@@ -8,6 +8,7 @@
 #include "eta_timeline.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 #include <time.h>
@@ -27,6 +28,7 @@ static struct {
     uint8_t devid[ETA_DEVID_LEN];   /* ours (SPEC 11.1) */
     char peer_path[512];
     char output_path[512], output[48];   /* the chosen DAC, saved across restarts (overrides alsa_device) */
+    char buffer_path[512];               /* the buffer level chosen with `buffer`, saved across restarts */
     const char *name;
     eta_caps caps;
     uint32_t s_max_packet, s_ppc;   /* the stream's */
@@ -129,6 +131,9 @@ static void send_caps(const rx_addr *dst)
     ADD(ETA_TAG_STATE, &st, 1);
     if (rx.dac_name[0]) ADD(ETA_TAG_DAC_NAME, rx.dac_name, (uint8_t)strlen(rx.dac_name));
     ADD(ETA_TAG_DEVICE_ID, h.devid, ETA_DEVID_LEN);   /* SPEC 11.1: in every CAPS */
+    uint8_t bm[2];
+    eta_put16(bm, (uint16_t)atomic_load(&rx.buffer_ms));
+    ADD(ETA_TAG_BUFFER_MS, bm, 2);   /* SPEC 1.4: the level senders aim for */
     send_to(dst);
 }
 
@@ -432,7 +437,8 @@ static int build_status(char *o, size_t cap)
     size_t n = 0;
     rx_snap s = get_snap();
     rx_cfg c = get_cfg();
-    P("{\"ok\":true,\"version\":1,\"role\":\"receiver\",\"uptime_s\":%.1f,\"state\":\"%s\",\"name\":", (double)(rx_mono() - h.start_ns) * 1e-9, stname[h.st]);
+    P("{\"ok\":true,\"version\":1,\"role\":\"receiver\",\"uptime_s\":%.1f,\"state\":\"%s\",\"buffer_ms\":%u,\"name\":", (double)(rx_mono() - h.start_ns) * 1e-9, stname[h.st],
+      (unsigned)atomic_load(&rx.buffer_ms));
     S(h.name);
     P(",\"interface\":");
     S(rx.ifname);
@@ -598,8 +604,27 @@ static int switch_output(const char *id, char *o, size_t cap)
     return ok_reply(o, cap, h.caps.n ? NULL : "switched; the device is busy or offers no usable format (retrying every second)");
 }
 
+/* SPEC 1.4: a new buffer level. Saved; senders hear it in CAPS; a running stream ends
+ * (as T_IDLE) so the next one starts at the new level instead of drifting there slowly. */
+static int set_buffer(const char *arg, char *o, size_t cap)
+{
+    char *end;
+    long ms = strtol(arg, &end, 10);
+    if (end == arg || *end || ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return ok_reply(o, cap, "buffer must be 30..500 ms");
+    if ((uint32_t)ms == atomic_load(&rx.buffer_ms)) return ok_reply(o, cap, NULL);
+    atomic_store(&rx.buffer_ms, (uint32_t)ms);
+    char v[16];
+    int n = snprintf(v, sizeof v, "%ld", ms);
+    if (eta_state_save(h.buffer_path, v, (size_t)n)) fprintf(stderr, "eta-rx: could not save the buffer level\n");
+    fprintf(stderr, "eta-rx: buffer level %ld ms\n", ms);
+    if (h.st == STREAMING) end_stream_idle();
+    if (h.paired) caps_to_all();
+    return ok_reply(o, cap, NULL);
+}
+
 static int handle_cmd(const char *cmd, char *o, size_t cap)
 {
+    if (!strncmp(cmd, "buffer ", 7)) return set_buffer(cmd + 7, o, cap);
     if (!strcmp(cmd, "outputs")) return build_outputs(o, cap);
     if (!strncmp(cmd, "output ", 7)) return switch_output(cmd + 7, o, cap);
     if (!strcmp(cmd, "status")) return build_status(o, cap);
@@ -688,6 +713,14 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
     if (getrandom(&h.epoch, sizeof h.epoch, 0) != sizeof h.epoch) h.epoch = (uint16_t)h.start_ns;
     snprintf(h.peer_path, sizeof h.peer_path, "%s/peer", state_dir);
     snprintf(h.output_path, sizeof h.output_path, "%s/output", state_dir);
+    snprintf(h.buffer_path, sizeof h.buffer_path, "%s/buffer_ms", state_dir);
+    char bv[16];
+    ssize_t bl = eta_state_load(h.buffer_path, bv, sizeof bv - 1);
+    if (bl > 0) {   /* a level chosen with `buffer` wins over the config file */
+        bv[bl] = 0;
+        long ms = strtol(bv, NULL, 10);
+        if (ms >= ETA_BUFFER_MIN_MS && ms <= ETA_BUFFER_MAX_MS) atomic_store(&rx.buffer_ms, (uint32_t)ms);
+    }
     ssize_t ol = eta_state_load(h.output_path, h.output, sizeof h.output - 1);
     if (ol > 0 && rx.sink == &alsa_sink) {   /* a DAC chosen with `output` wins over the config file */
         h.output[ol] = 0;

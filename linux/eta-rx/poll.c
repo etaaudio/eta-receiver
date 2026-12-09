@@ -91,7 +91,7 @@ static void on_packet(const net_pkt *k, uint64_t now)
     atomic_store_explicit(&rx.q.head, head + 1, memory_order_release);
 }
 
-/* Output, once per cycle. Start rule: the 50 ms level target received ahead
+/* Output, once per cycle. Start rule: the buffer level (buffer_ms) received ahead
  * of committed_pos (SPEC 8.1: at least 30, SHOULD 50), then queue 20 ms and
  * start, so the clock loop starts on target. Afterwards top up to 20 ms; any
  * position not received by then plays as silence. */
@@ -99,7 +99,7 @@ static int64_t output_cycle(uint64_t now)
 {
     if (!p.cfg.open) return 0;
     if (!p.running) {
-        if (p.cfg.accepting && ring_ahead(&rx.ring) >= MS_FRAMES(ETA_TARGET_MS)) {
+        if (p.cfg.accepting && ring_ahead(&rx.ring) >= MS_FRAMES(atomic_load_explicit(&rx.buffer_ms, memory_order_relaxed))) {
             rx.sink->fill(&rx.ring, MS_FRAMES(ETA_ALSA_FILL_MS));
             rx.sink->start();
             p.running = true;
