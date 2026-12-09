@@ -71,7 +71,7 @@ size_t      rx_peers_format(const rx_peers *t, char *buf, size_t cap);   /* the 
 void        rx_peers_parse(rx_peers *t, const char *buf, size_t len);
 
 /* ---- dnssd.c: DNS-SD announcement (SPEC 2.6), helper thread only ---- */
-/* (Re)register when anything changed; retries after errors. A no-op build without ETA_DNSSD. */
+/* (Re)register when anything changed; retries after errors. A no-op when libdns_sd.so.1 isn't installed. */
 void dnssd_announce(const char *name, const char *ifname, const uint8_t id[ETA_DEVID_LEN], bool udp, bool raw);
 void dnssd_poll(void);   /* service the daemon connection; never blocks */
 void dnssd_stop(void);

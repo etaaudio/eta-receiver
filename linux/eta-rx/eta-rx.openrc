@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# ETA receiver for OpenRC systems (GentooPlayer, Gentoo, Alpine...). SPDX-License-Identifier: MIT
+# Same as eta-rx.service: runs as eta:audio with only the capabilities it needs.
+#   rc-update add eta-rx default && rc-service eta-rx start
+description="ETA receiver"
+command=/usr/bin/eta-rx
+command_args="--foreground"
+command_user="eta:audio"
+supervisor=supervise-daemon
+respawn_delay=5
+capabilities="^cap_net_raw,^cap_sys_nice,^cap_ipc_lock"   # OpenRC 0.45+
+rc_ulimit="-l unlimited"
+
+depend() {
+    need net
+    after alsasound
+    use avahi-daemon
+}
+
+start_pre() {
+    checkpath -d -o eta:audio -m 0755 /run/eta-rx /var/lib/eta-rx
+    /usr/lib/eta/eta-tune
+}

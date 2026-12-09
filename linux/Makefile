@@ -3,7 +3,8 @@
 # as their files arrive.
 CC      ?= cc
 CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I../common
+WERROR  ?= -Werror   # distribution builds: make WERROR= (newer compilers add warnings)
+CFLAGS  += -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I../common
 COMMON  := ../common
 
 SEND_SRC := eta-send/main.c eta-send/net_tx.c eta-send/net_tx_udp.c $(COMMON)/eta_conf.c \
@@ -12,13 +13,8 @@ SEND_SRC := eta-send/main.c eta-send/net_tx.c eta-send/net_tx_udp.c $(COMMON)/et
 RX_SRC := $(wildcard eta-rx/*.c) \
           $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c
 
-# DNS-SD announcement (SPEC 2.6) through Avahi's dns_sd.h layer, when installed:
-# sudo apt install libavahi-compat-libdnssd-dev. DNSSD=0 builds without it.
-DNSSD ?= $(shell pkg-config --exists avahi-compat-libdns_sd 2>/dev/null && echo 1 || echo 0)
-ifeq ($(DNSSD),1)
-RX_CFLAGS := -DETA_DNSSD $(shell pkg-config --cflags avahi-compat-libdns_sd)
-RX_LIBS   := $(shell pkg-config --libs avahi-compat-libdns_sd)
-endif
+# DNS-SD (SPEC 2.6): libdns_sd.so.1 (Avahi's compat layer) is loaded at run time, so it is no build dependency.
+RX_LIBS := -ldl
 
 all: eta-send/eta-send eta-rx/eta-rx eta-hwstamp ../tools/eta-mkfile
 
@@ -29,7 +25,6 @@ eta-hwstamp: eta-hwstamp.c
 	$(CC) $(CFLAGS) ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c -o $@
 
 eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
-	@[ "$(DNSSD)" = 1 ] || echo "note: eta-rx without DNS-SD (install libavahi-compat-libdnssd-dev to announce)"
 	$(CC) $(CFLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
 
 eta-send/eta-send: $(SEND_SRC) eta-send/net_tx.h $(wildcard $(COMMON)/*.h)
@@ -51,6 +46,9 @@ install: all
 	install -D -m 0755 eta-tune $(DESTDIR)/usr/lib/eta/eta-tune
 	install -D -m 0755 eta-hwstamp $(DESTDIR)/usr/lib/eta/eta-hwstamp
 	install -D -m 0755 migrate.sh $(DESTDIR)/usr/lib/eta/migrate.sh
+	install -D -m 0755 first-config.sh $(DESTDIR)/usr/lib/eta/first-config.sh
+	install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/usr/share/eta/eta-rx.conf
+	install -D -m 0755 eta-rx/eta-rx.openrc $(DESTDIR)/usr/share/eta/eta-rx.openrc
 	install -D -m 0644 eta-rx/eta-rx.service $(DESTDIR)/etc/systemd/system/eta-rx.service
 	[ -n "$(DESTDIR)" ] || ! command -v systemctl >/dev/null || systemctl daemon-reload
 	[ -e $(DESTDIR)/etc/eta-rx.conf ] || install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/etc/eta-rx.conf

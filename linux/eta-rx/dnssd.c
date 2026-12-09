@@ -1,20 +1,68 @@
 /* DNS-SD announcement (SPEC 2.6). SPDX-License-Identifier: MIT
  *
  * _eta._udp, instance name = our NAME, port 47111, TXT txtvers/id/v/udp/raw,
- * on the configured interface. Uses the mDNSResponder dns_sd.h API: native on
- * macOS, and on Linux Avahi's compatibility library (libavahi-compat-libdnssd-dev,
- * -ldns_sd), since avahi-daemon already owns port 5353. linux/Makefile defines
- * ETA_DNSSD when that library is installed; without it the receiver runs as
- * before and says once that it isn't announcing. Helper thread only. */
+ * on the configured interface, through the mDNSResponder dns_sd.h API. On Linux
+ * that library is Avahi's compatibility layer (libdns_sd.so.1: Debian/Raspberry
+ * Pi OS libavahi-compat-libdnssd1, Arch avahi, Gentoo avahi[mdnsresponder-compat]),
+ * since avahi-daemon owns port 5353. It is loaded at run time, so one binary runs
+ * on every distribution: without it the receiver works and says once that it
+ * isn't announcing. Helper thread only. */
 #include "rx.h"
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <net/if.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 
-#ifdef ETA_DNSSD
-#include <arpa/inet.h>
-#include <dns_sd.h>
-#include <net/if.h>
-#include <poll.h>
+/* The few dns_sd.h declarations used (a stable C ABI since 2002), so no headers are needed to build. */
+typedef struct DNSServiceRef_t *DNSServiceRef;
+typedef uint32_t DNSServiceFlags;
+typedef int32_t DNSServiceErrorType;
+typedef union { char data[16]; char *align; } TXTRecordRef;
+typedef void (*DNSServiceRegisterReply)(DNSServiceRef, DNSServiceFlags, DNSServiceErrorType, const char *, const char *,
+                                        const char *, void *);
+static struct {
+    DNSServiceErrorType (*reg)(DNSServiceRef *, DNSServiceFlags, uint32_t, const char *, const char *, const char *,
+                               const char *, uint16_t, uint16_t, const void *, DNSServiceRegisterReply, void *);
+    int (*sockfd)(DNSServiceRef);
+    DNSServiceErrorType (*process)(DNSServiceRef);
+    void (*dealloc)(DNSServiceRef);
+    void (*txt_create)(TXTRecordRef *, uint16_t, void *);
+    DNSServiceErrorType (*txt_set)(TXTRecordRef *, const char *, uint8_t, const void *);
+    uint16_t (*txt_len)(const TXTRecordRef *);
+    const void *(*txt_bytes)(const TXTRecordRef *);
+    void (*txt_free)(TXTRecordRef *);
+} L;
+#define DNSServiceRegister L.reg
+#define DNSServiceRefSockFD L.sockfd
+#define DNSServiceProcessResult L.process
+#define DNSServiceRefDeallocate L.dealloc
+#define TXTRecordCreate L.txt_create
+#define TXTRecordSetValue L.txt_set
+#define TXTRecordGetLength L.txt_len
+#define TXTRecordGetBytesPtr L.txt_bytes
+#define TXTRecordDeallocate L.txt_free
+#define DNSSD_API
+
+/* 1 loaded, -1 not available (said once). */
+static int load(void)
+{
+    static int state;
+    if (state) return state;
+    void *h = dlopen("libdns_sd.so.1", RTLD_NOW);
+    if (!h) h = dlopen("libdns_sd.so", RTLD_NOW);
+    const char *const names[] = { "DNSServiceRegister", "DNSServiceRefSockFD", "DNSServiceProcessResult", "DNSServiceRefDeallocate",
+                                  "TXTRecordCreate", "TXTRecordSetValue", "TXTRecordGetLength", "TXTRecordGetBytesPtr", "TXTRecordDeallocate" };
+    void **slots = (void **)&L;
+    for (size_t i = 0; h && i < sizeof names / sizeof names[0]; i++)
+        if (!(slots[i] = dlsym(h, names[i]))) h = NULL;
+    if (!h) {
+        fprintf(stderr, "eta-rx: no DNS-SD library (libdns_sd.so.1 from Avahi's compat package): not announcing on the network\n");
+        return state = -1;
+    }
+    return state = 1;
+}
 
 #define RETRY_NS 10000000000ull   /* after an error: try again in 10 s (avahi-daemon restarting, say) */
 
@@ -44,6 +92,7 @@ static void DNSSD_API on_reg(DNSServiceRef r, DNSServiceFlags flags, DNSServiceE
 
 void dnssd_announce(const char *name, const char *ifname, const uint8_t id[ETA_DEVID_LEN], bool udp, bool raw)
 {
+    if (load() < 0) return;
     char nm[64];
     size_t l = strlen(name);
     if (l > 63) for (l = 63; l && ((unsigned char)name[l] & 0xc0) == 0x80; l--) {}   /* a DNS label: 63 bytes, whole UTF-8 characters */
@@ -96,16 +145,3 @@ void dnssd_stop(void)
     ref = NULL;
 }
 
-#else
-
-void dnssd_announce(const char *name, const char *ifname, const uint8_t id[ETA_DEVID_LEN], bool udp, bool raw)
-{
-    static bool said;
-    (void)name; (void)ifname; (void)id; (void)udp; (void)raw;
-    if (!said) fprintf(stderr, "eta-rx: built without DNS-SD (libavahi-compat-libdnssd-dev): not announcing on the network\n");
-    said = true;
-}
-void dnssd_poll(void) {}
-void dnssd_stop(void) {}
-
-#endif
