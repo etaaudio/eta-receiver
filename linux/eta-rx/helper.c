@@ -610,7 +610,7 @@ static int set_buffer(const char *arg, char *o, size_t cap)
 {
     char *end;
     long ms = strtol(arg, &end, 10);
-    if (end == arg || *end || ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return ok_reply(o, cap, "buffer must be 30..500 ms");
+    if (end == arg || *end || ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return ok_reply(o, cap, "buffer must be 10..500 ms");
     if ((uint32_t)ms == atomic_load(&rx.buffer_ms)) return ok_reply(o, cap, NULL);
     atomic_store(&rx.buffer_ms, (uint32_t)ms);
     char v[16];

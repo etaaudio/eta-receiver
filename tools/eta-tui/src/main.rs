@@ -63,8 +63,10 @@ struct Picker {
 }
 
 /// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4): a row per preset.
-const BUFFERS: [(u32, &str); 7] = [
-    (30, "lowest latency: wired, real-time kernel"),
+const BUFFERS: [(u32, &str); 9] = [
+    (10, "lowest latency: needs busy mode on a PREEMPT_RT kernel"),
+    (20, "very low: real-time kernel recommended"),
+    (30, "low: wired, a quiet receiver"),
     (50, "default: a direct cable"),
     (100, "a busy wired network"),
     (150, ""),

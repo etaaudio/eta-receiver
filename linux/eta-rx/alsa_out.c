@@ -85,6 +85,11 @@ static int open_(eta_format f, uint32_t rate)
     snd_pcm_hw_params_t *p;
     snd_pcm_sw_params_t *sw;
     unsigned period = 5000, buffer = 40000;   /* µs, nearest allowed */
+    if (atomic_load(&rx.buffer_ms) < ETA_LOW_LATENCY_MS) {   /* small buffer: small periods, so less sits in the queue */
+        period = 1000;
+        buffer = 4 * eta_alsa_fill_ms(atomic_load(&rx.buffer_ms)) * 1000;
+        if (buffer < 4 * period) buffer = 4 * period;
+    }
     snd_pcm_uframes_t boundary;
     close_();
     if (snd_pcm_open(&h, rx.alsa_device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) return ETA_ERR_NO_DAC;

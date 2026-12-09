@@ -10,6 +10,7 @@
 static struct {
     rx_cfg cfg;            /* the settings in force */
     bool running;          /* output started */
+    uint32_t fill;         /* frames to keep queued to the DAC driver: eta_alsa_fill_ms(buffer level) */
     uint32_t counters[6], missing_cycles;
     uint32_t drop_stranger, drop_closed, drop_header, drop_short;
     uint64_t packets, bytes, last_audio_ns, last_cycle_ts, last_write;
@@ -93,19 +94,21 @@ static void on_packet(const net_pkt *k, uint64_t now)
 
 /* Output, once per cycle. Start rule: the buffer level (buffer_ms) received ahead
  * of committed_pos (SPEC 8.1: at least 30, SHOULD 50), then queue 20 ms and
- * start, so the clock loop starts on target. Afterwards top up to 20 ms; any
+ * start, so the clock loop starts on target. Afterwards keep the fill topped up; any
  * position not received by then plays as silence. */
 static int64_t output_cycle(uint64_t now)
 {
     if (!p.cfg.open) return 0;
     if (!p.running) {
-        if (p.cfg.accepting && ring_ahead(&rx.ring) >= MS_FRAMES(atomic_load_explicit(&rx.buffer_ms, memory_order_relaxed))) {
-            rx.sink->fill(&rx.ring, MS_FRAMES(ETA_ALSA_FILL_MS));
+        uint32_t level = atomic_load_explicit(&rx.buffer_ms, memory_order_relaxed);
+        if (p.cfg.accepting && ring_ahead(&rx.ring) >= MS_FRAMES(level)) {
+            p.fill = MS_FRAMES(eta_alsa_fill_ms(level));
+            rx.sink->fill(&rx.ring, p.fill);
             rx.sink->start();
             p.running = true;
             p.last_write = now;
         }
-        return p.running ? MS_FRAMES(ETA_ALSA_FILL_MS) : 0;
+        return p.running ? p.fill : 0;
     }
     int64_t d = rx.sink->delay();
     if (!p.cfg.accepting) {              /* after CLOSE: play out, then stop; running dry is expected */
@@ -122,7 +125,7 @@ static int64_t output_cycle(uint64_t now)
      * USB DAC frees space only once per period, so most cycles write nothing. */
     eta_histo_add(&rx.write, (uint32_t)((now - p.last_write) / 1000));
     p.last_write = now;
-    int64_t want = MS_FRAMES(ETA_ALSA_FILL_MS) - d;
+    int64_t want = (int64_t)p.fill - d;
     if (want > 0) {
         rx.sink->fill(&rx.ring, (uint32_t)want);
         d += want;
