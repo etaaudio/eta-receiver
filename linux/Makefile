@@ -10,6 +10,7 @@ COMMON  := ../common
 
 SEND_SRC := eta-send/main.c eta-send/net_tx.c eta-send/net_tx_udp.c $(COMMON)/eta_conf.c \
             $(COMMON)/eta_proto.c $(COMMON)/eta_timeline.c $(COMMON)/eta_clock.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_format.c
+SEND_LINUX := eta-send/source_aloop.c
 
 RX_SRC := $(wildcard eta-rx/*.c) \
           $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c
@@ -28,8 +29,8 @@ eta-hwstamp: eta-hwstamp.c
 eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
 
-eta-send/eta-send: $(SEND_SRC) eta-send/net_tx.h $(wildcard $(COMMON)/*.h)
-	$(CC) $(CFLAGS) $(ETA_FLAGS) $(SEND_SRC) -o $@ -lm
+eta-send/eta-send: $(SEND_SRC) $(SEND_LINUX) eta-send/net_tx.h $(wildcard $(COMMON)/*.h)
+	$(CC) $(CFLAGS) $(ETA_FLAGS) $(SEND_SRC) $(SEND_LINUX) -o $@ -lm -lasound
 
 # macOS: the same sender over BPF (M0 test a). make -C linux eta-send-mac; run with sudo.
 eta-send-mac: $(subst net_tx.c,net_tx_bpf.c,$(SEND_SRC)) eta-send/net_tx.h
@@ -51,6 +52,13 @@ install: all
 	install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/usr/share/eta/eta-rx.conf
 	install -D -m 0755 eta-rx/eta-rx.openrc $(DESTDIR)/usr/share/eta/eta-rx.openrc
 	install -D -m 0644 eta-rx/eta-rx.service $(DESTDIR)/etc/systemd/system/eta-rx.service
+	# sender device (off until enabled): systemctl enable --now eta-send
+	install -D -m 0755 eta-send/eta-send $(DESTDIR)/usr/bin/eta-send
+	install -D -m 0644 eta-send/eta-send.service $(DESTDIR)/usr/lib/systemd/system/eta-send.service
+	install -D -m 0644 eta-send/eta-modprobe.conf $(DESTDIR)/usr/lib/modprobe.d/eta.conf
+	install -D -m 0644 eta-send/50-eta.alsa.conf $(DESTDIR)/etc/alsa/conf.d/50-eta.conf
+	install -D -m 0644 eta-send/50-eta.wireplumber.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/50-eta.conf
+	install -D -m 0644 eta-send/eta-send.default $(DESTDIR)/usr/share/eta/eta-send.default
 	[ -n "$(DESTDIR)" ] || ! command -v systemctl >/dev/null || systemctl daemon-reload
 	[ -e $(DESTDIR)/etc/eta-rx.conf ] || install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/etc/eta-rx.conf
 	[ ! -x ../tools/eta-tui/target/release/eta-tui ] || install -D -m 0755 ../tools/eta-tui/target/release/eta-tui $(DESTDIR)/usr/bin/eta-tui
