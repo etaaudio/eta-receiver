@@ -4,7 +4,8 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -g
 WERROR  ?= -Werror   # distribution builds: make WERROR= (newer compilers add warnings)
-CFLAGS  += -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I../common
+# ETA's own flags stay apart from CFLAGS, so `make CFLAGS=...` (Gentoo, distro builds) only adds optimisation flags
+ETA_FLAGS := -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I../common
 COMMON  := ../common
 
 SEND_SRC := eta-send/main.c eta-send/net_tx.c eta-send/net_tx_udp.c $(COMMON)/eta_conf.c \
@@ -19,16 +20,16 @@ RX_LIBS := -ldl
 all: eta-send/eta-send eta-rx/eta-rx eta-hwstamp ../tools/eta-mkfile
 
 eta-hwstamp: eta-hwstamp.c
-	$(CC) $(CFLAGS) $< -o $@
+	$(CC) $(CFLAGS) $(ETA_FLAGS) $< -o $@
 
 ../tools/eta-mkfile: ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c $(wildcard $(COMMON)/*.h)
-	$(CC) $(CFLAGS) ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c -o $@
+	$(CC) $(CFLAGS) $(ETA_FLAGS) ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c -o $@
 
 eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
-	$(CC) $(CFLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
+	$(CC) $(CFLAGS) $(ETA_FLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
 
 eta-send/eta-send: $(SEND_SRC) eta-send/net_tx.h $(wildcard $(COMMON)/*.h)
-	$(CC) $(CFLAGS) $(SEND_SRC) -o $@ -lm
+	$(CC) $(CFLAGS) $(ETA_FLAGS) $(SEND_SRC) -o $@ -lm
 
 # macOS: the same sender over BPF (M0 test a). make -C linux eta-send-mac; run with sudo.
 eta-send-mac: $(subst net_tx.c,net_tx_bpf.c,$(SEND_SRC)) eta-send/net_tx.h
