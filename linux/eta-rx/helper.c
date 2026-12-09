@@ -31,7 +31,7 @@ static struct {
     char buffer_path[512];               /* the buffer level chosen with `buffer`, saved across restarts */
     const char *name;
     eta_caps caps;
-    uint32_t s_max_packet, s_ppc;   /* the stream's */
+    uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
     uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try;
     uint64_t rate_packets, rate_bytes;
     double pps, bps;
@@ -303,7 +303,7 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
     uint16_t gen = eta_get16(t->v[ETA_TAG_GENERATION]);
     eta_format f = (eta_format)t->v[ETA_TAG_FORMAT][0];
     uint32_t rate = eta_get32(t->v[ETA_TAG_RATE]), mp = eta_get16(t->v[ETA_TAG_MAX_PACKET]);
-    uint32_t ppc = t->v[ETA_TAG_PACKETS_PER_CYCLE][0];
+    uint32_t ppc = t->v[ETA_TAG_PACKETS_PER_CYCLE][0], cyc = eta_get16(t->v[ETA_TAG_CYCLE_US]);
     rx_cfg c = get_cfg();
     uint8_t g[2];
     eta_put16(g, gen);
@@ -313,17 +313,18 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
     for (uint32_t i = 0; i < h.caps.n; i++) listed |= h.caps.e[i].format == f && h.caps.e[i].rate == rate;
     if (!listed || !eta_bytes_per_frame(f)) { send_error(src, ETA_ERR_UNSUPPORTED_FORMAT, "format/rate not in CAPS"); return; }
     if (mp > net_max_packet(&rx.net, src) || mp <= (uint32_t)ETA_AUDIO_HDR + eta_bytes_per_frame(f) ||
-        ppc != eta_packets_per_cycle(rate, eta_bytes_per_frame(f), (uint16_t)(mp - ETA_AUDIO_HDR)) ||
-        eta_get16(t->v[ETA_TAG_CYCLE_US]) != ETA_CYCLE_US) {
-        send_error(src, ETA_ERR_BAD_PACKET_SIZE, "max_packet or packets_per_cycle");
+        !eta_cycle_ok(cyc) ||   /* SPEC 1.6: the sender's cycle, 250..4000 us */
+        ppc != eta_packets_per_cycle(rate, eta_bytes_per_frame(f), (uint16_t)(mp - ETA_AUDIO_HDR), cyc)) {
+        send_error(src, ETA_ERR_BAD_PACKET_SIZE, "max_packet, packets_per_cycle or cycle");
         return;
     }
     int e = rx.sink->open(f, rate);
     if (e) { send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format"); return; }
     h.s_max_packet = mp;
     h.s_ppc = ppc;
+    h.s_cycle_us = cyc;
     set_cfg(true, true, gen, f, rate);
-    fprintf(stderr, "eta-rx: stream %u: format 0x%02x at %u Hz, max_packet %u, %u packets/cycle\n", gen, f, rate, mp, ppc);
+    fprintf(stderr, "eta-rx: stream %u: format 0x%02x at %u Hz, max_packet %u, %u packets per %u us cycle\n", gen, f, rate, mp, ppc, cyc);
     go(STREAMING);
 ok:
     eta_ctrl_begin(out, sizeof out, ETA_T_OPEN_OK, h.epoch);
@@ -510,10 +511,10 @@ static int build_status(char *o, size_t cap)
     P(",\"output\":\"%s\"},\"stream\":", rx.sink == &sim_sink ? "simulated" : "alsa");
     if (h.st == STREAMING && s.cfg_seq == c.seq) {
         int64_t buffered = s.delay + (s.ring_level > 0 ? s.ring_level : 0);
-        P("{\"generation\":%u,\"format\":\"%s\",\"rate\":%u,\"max_packet\":%u,\"packets_per_cycle\":%u,"
+        P("{\"generation\":%u,\"format\":\"%s\",\"rate\":%u,\"max_packet\":%u,\"packets_per_cycle\":%u,\"cycle_us\":%u,"
           "\"played_pos\":%llu,\"committed_pos\":%llu,\"output_delay_frames\":%lld,\"ring_level_frames\":%lld,"
           "\"buffered_ms\":%.2f,\"output_running\":%s}",
-          c.gen, fmt_name(c.fmt), c.rate, h.s_max_packet, h.s_ppc, (unsigned long long)(s.committed - (uint64_t)s.delay),
+          c.gen, fmt_name(c.fmt), c.rate, h.s_max_packet, h.s_ppc, h.s_cycle_us, (unsigned long long)(s.committed - (uint64_t)s.delay),
           (unsigned long long)s.committed, (long long)s.delay, (long long)s.ring_level,
           c.rate ? buffered * 1000.0 / c.rate : 0.0, s.running ? "true" : "false");
     } else P("null");

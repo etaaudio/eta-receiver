@@ -33,7 +33,7 @@ fn default_socket() -> String {
 }
 const POLL: Duration = Duration::from_millis(200);
 const HISTORY: usize = 150; // 30 s at 5 polls/s
-const CYCLE_US: f64 = 500.0;
+const CYCLE_US: f64 = 500.0;   // the default; the stream's own cycle_us wins (SPEC 1.6)
 const WIFI_WARNING: &str = "Wi-Fi is experimental on ETA v1: higher latency, possible dropouts. The receiver may need \
 `eta-rx --unpair` and `interface = wlan0`. Switch? (y/n)";
 
@@ -75,6 +75,16 @@ const BUFFERS: [(u32, &str); 9] = [
     (500, "most robust, half a second behind"),
 ];
 
+/// The sender's cycle picker (`cycle <us>`, SPEC 1.6).
+const CYCLES: [(u32, &str); 6] = [
+    (250, "4,000 cycles/s: steadiest on a quiet wired link, most load"),
+    (500, "2,000 cycles/s: default"),
+    (1000, "1,000 cycles/s"),
+    (2000, "500 cycles/s: lighter load, bigger packets"),
+    (3000, "333 cycles/s"),
+    (4000, "250 cycles/s: Wi-Fi, fewest packets"),
+];
+
 /// The receiver's DAC picker: `outputs`, one row per playback device.
 struct Outputs {
     items: Vec<Value>,
@@ -99,6 +109,7 @@ struct App {
     picker: Option<Picker>,
     outputs: Option<Outputs>,
     buffer_pick: Option<usize>,   // receiver: the buffer level picker's selected row
+    cycle_pick: Option<usize>,    // sender: the send cycle picker's selected row
     pairing: Option<Pairing>,
     unpair_confirm: bool,
     msg: Option<(String, bool)>, // text, is_error
@@ -242,6 +253,20 @@ impl App {
             }
             return false;
         }
+        if let Some(sel) = self.cycle_pick {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.cycle_pick = None,
+                KeyCode::Up | KeyCode::Char('k') => self.cycle_pick = Some(sel.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => self.cycle_pick = Some((sel + 1).min(CYCLES.len() - 1)),
+                KeyCode::Enter => {
+                    let us = CYCLES[sel].0;
+                    self.cycle_pick = None;
+                    self.run(&format!("cycle {us}"), &format!("send cycle {us} us (a playing stream restarts)"));
+                }
+                _ => {}
+            }
+            return false;
+        }
         if let Some(sel) = self.buffer_pick {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.buffer_pick = None,
@@ -313,6 +338,10 @@ impl App {
             KeyCode::Char('>') | KeyCode::Char('.') if self.sender() && self.playing() => self.run("play next", "next track"),
             KeyCode::Char('<') | KeyCode::Char(',') if self.sender() && self.playing() => self.run("play prev", "previous track"),
             KeyCode::Char('x') if self.sender() && self.playing() => self.run("play stop", "stopped"),
+            KeyCode::Char('c') if self.sender() => {
+                let cur = self.status.as_ref().ok().and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32;
+                self.cycle_pick = Some(CYCLES.iter().position(|c| c.0 >= cur).unwrap_or(1));
+            }
             KeyCode::Char('o') => self.open_outputs(),   // the receiver's DAC: here, or from the Mac over SET
             KeyCode::Char('b') => {
                 let cur = self.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
@@ -393,10 +422,10 @@ fn state_color(s: &str) -> Color {
 }
 
 /// One timing value against the 500 µs cycle: green within ±50, yellow ±200, red beyond.
-fn timing_span(x: Option<f64>, w: usize) -> Span<'static> {
+fn timing_span(x: Option<f64>, w: usize, cycle_us: f64) -> Span<'static> {
     match x {
         Some(x) => {
-            let d = x - CYCLE_US;
+            let d = x - cycle_us;
             let c = if d.abs() <= 50.0 { Color::Green } else if d.abs() <= 200.0 { Color::Yellow } else { Color::Red };
             Span::styled(format!("{:>w$}", format!("{x:.0} ({d:+.0})")), Style::default().fg(c))
         }
@@ -460,6 +489,9 @@ fn draw(f: &mut Frame, app: &App) {
     }
     if let Some(sel) = app.buffer_pick {
         draw_buffer_pick(f, app, sel);
+    }
+    if let Some(sel) = app.cycle_pick {
+        draw_cycle_pick(f, app, sel);
     }
     if let Some(p) = &app.pairing {
         draw_pairing(f, app, p);
@@ -530,7 +562,7 @@ fn draw_receiver(f: &mut Frame, app: &App, v: &Value) {
         kv("glitches", format!("gaps {}  underruns {}  late {}", txt(v, &["counters", "gaps"]), txt(v, &["counters", "underruns"]), txt(v, &["counters", "late"]))),
     ];
     if num(v, &["arrival_us", "count"]).unwrap_or(0.0) > 0.0 {
-        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(num(v, &["arrival_us", "p999"]), 0), Span::raw(" µs")]));
+        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(num(v, &["arrival_us", "p999"]), 0, num(v, &["stream", "cycle_us"]).unwrap_or(CYCLE_US)), Span::raw(" µs")]));
     }
     if let (Some(p), Some(r)) = (num(v, &["stream", "played_pos"]), num(v, &["stream", "rate"])) {
         if r > 0.0 { let t = (p / r) as u64; health.push(kv("played", format!("{}:{:02}", t / 60, t % 60))); }
@@ -642,7 +674,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
         kv("clock", match num(v, &["ppm"]) { Some(p) => format!("{p:+.1} ppm vs the DAC"), None => "—".into() }),
     ];
     if a.iter().any(|x| *x != 0.0) {
-        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(a.get(2).copied(), 0), Span::raw(" µs")]));
+        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(a.get(2).copied(), 0, num(v, &["cycle_us"]).unwrap_or(CYCLE_US)), Span::raw(" µs")]));
     }
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
@@ -652,7 +684,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
 
-    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  b buffer  o DAC  i path  p pairing" } else { "q quit  b buffer  o receiver DAC  i output path  p pairing  u unpair" };
+    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  b buffer  o DAC  c cycle  i path" } else { "q quit  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair" };
     footer(f, foot, app, keys);
 }
 
@@ -708,6 +740,27 @@ fn draw_picker(f: &mut Frame, p: &Picker) {
     }
     let h = lines.len() as u16 + if p.confirm.is_some() { 4 } else { 2 };
     popup(f, 84, h, "Output path", lines);
+}
+
+fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
+    let v = app.status.as_ref().ok();
+    let cur = v.and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32;
+    let ppc = v.and_then(|v| num(v, &["packets_per_cycle"])).filter(|p| *p > 0.0);
+    let mut lines = Vec::new();
+    for (i, (us, note)) in CYCLES.iter().enumerate() {
+        let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {} {:>5} us  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us), base),
+            Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        match ppc { Some(p) => format!("Now: {p:.0} packet(s) per cycle. Older receivers take only 500 us; ETA falls back."), None => "Older receivers take only 500 us; ETA falls back to it.".into() },
+        Style::default().fg(Color::DarkGray))));
+    lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", Style::default().fg(Color::DarkGray))));
+    let h = lines.len() as u16 + 2;
+    popup(f, 84, h, "Send cycle", lines);
 }
 
 fn draw_buffer_pick(f: &mut Frame, app: &App, sel: usize) {
@@ -943,6 +996,7 @@ fn main() -> std::io::Result<()> {
         picker: None,
         outputs: None,
         buffer_pick: None,
+        cycle_pick: None,
         pairing: None,
         unpair_confirm: false,
         msg: None,
