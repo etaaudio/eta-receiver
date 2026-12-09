@@ -1,0 +1,75 @@
+#!/bin/sh
+# eta-tune: real-time and network settings for eta-rx (design item 28).
+# Runs as root from the systemd unit before eta-rx starts. Every step logs
+# success or why it failed, and the next step runs regardless: eta-rx itself
+# refuses busy mode if something it needs is missing.
+CONF=${1:-/etc/eta-rx.conf}
+
+# Value of a key in CONF (key = value; # comments), or $2 if absent.
+conf() {
+    v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*\$/\1/p" "$CONF" 2>/dev/null | tail -n 1)
+    echo "${v:-$2}"
+}
+log() { echo "eta-tune: $*"; }
+step() {   # step <description> <command...>
+    d=$1
+    shift
+    if out=$("$@" 2>&1); then log "ok: $d"; else log "FAILED: $d: $out"; fi
+}
+
+IF=$(conf interface "")
+POLL=$(conf poll_cpu 3)
+IRQ=$(conf irq_cpu 2)
+FAIR=$(conf fair_server_ns "")
+[ -n "$IF" ] || { log "no interface in $CONF; nothing to tune"; exit 0; }
+
+# 1. No real-time throttling: the polling thread never sleeps.
+step "sched_rt_runtime_us = -1" sh -c "echo -1 > /proc/sys/kernel/sched_rt_runtime_us"
+
+# 2. Kernel 6.12+: fair-server runtime on the polling core.
+major=$(uname -r | cut -d. -f1)
+minor=$(uname -r | cut -d. -f2)
+if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 12 ]; }; then
+    [ -d /sys/kernel/debug/sched ] || step "mount debugfs" mount -t debugfs none /sys/kernel/debug
+    if [ -n "$FAIR" ]; then
+        step "fair server cpu$POLL = $FAIR ns" sh -c "echo $FAIR > /sys/kernel/debug/sched/fair_server/cpu$POLL/runtime"
+    else
+        log "fair_server_ns not set in $CONF; leaving the kernel default"
+    fi
+fi
+
+# 3-4. Network interrupts on irq_cpu, and irqbalance stopped so they stay there.
+if command -v systemctl >/dev/null && systemctl is-active -q irqbalance 2>/dev/null; then
+    step "stop irqbalance" systemctl stop irqbalance
+fi
+if [ -d "/sys/class/net/$IF/device/msi_irqs" ]; then
+    for irq in $(ls "/sys/class/net/$IF/device/msi_irqs"); do
+        step "irq $irq -> cpu $IRQ" sh -c "echo $IRQ > /proc/irq/$irq/smp_affinity_list"
+    done
+else
+    log "no MSI interrupts listed for $IF (e.g. Pi built-in Ethernet); leaving interrupt placement alone"
+fi
+
+# 5. Jumbo frames if the interface takes them.
+if ip link set "$IF" mtu 9000 2>/dev/null; then log "ok: $IF mtu 9000"; else log "$IF keeps mtu $(cat "/sys/class/net/$IF/mtu"): 9000 not supported"; fi
+
+# 6-7. No interrupt coalescing, no Energy-Efficient Ethernet: both add latency.
+if command -v ethtool >/dev/null; then
+    step "$IF rx-usecs 0" ethtool -C "$IF" rx-usecs 0
+    step "$IF tx-usecs 0" ethtool -C "$IF" tx-usecs 0
+    step "$IF EEE off" ethtool --set-eee "$IF" eee off
+else
+    log "ethtool not installed; skipping coalescing and EEE (apt install ethtool)"
+fi
+
+# 8. Hardware receive timestamps.
+step "hardware timestamps on $IF" /usr/lib/eta/eta-hwstamp "$IF"
+
+# 9. The polling core should be isolated.
+if grep -qw "$POLL" /sys/devices/system/cpu/isolated 2>/dev/null ||
+    awk -v c="$POLL" -F, '{for(i=1;i<=NF;i++){split($i,r,"-"); if(c>=r[1] && c<=(r[2]==""?r[1]:r[2])) f=1}} END{exit !f}' /sys/devices/system/cpu/isolated 2>/dev/null; then
+    log "ok: cpu $POLL is isolated"
+else
+    log "WARNING: cpu $POLL is not isolated; add isolcpus=$POLL nohz_full=$POLL rcu_nocbs=$POLL to the kernel command line"
+fi
+exit 0

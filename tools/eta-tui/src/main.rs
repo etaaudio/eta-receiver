@@ -1,0 +1,902 @@
+//! eta-tui: live view of eta-rx (receiver), etad (Mac sender) or eta-send.exe (Windows sender), from their status
+//! sockets (docs/status-socket.md). SPDX-License-Identifier: MIT
+//!
+//! Replies are read as serde_json::Value rather than typed structs, so null and
+//! unknown fields need no special handling: a missing value shows as "—".
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use uds_windows::UnixStream; // AF_UNIX on Windows 10+; std has no UnixStream there
+use std::time::{Duration, Instant};
+
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, Paragraph, Sparkline};
+use ratatui::{Frame, Terminal};
+use serde_json::Value;
+
+fn default_socket() -> String {
+    if cfg!(windows) {
+        // eta-send.exe serves it in the user's own folder (windows/status_win.c)
+        format!("{}\\ETA\\eta-send.sock", std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()))
+    } else if cfg!(target_os = "macos") {
+        "/var/run/eta/etad.sock".into()
+    } else {
+        "/run/eta-rx/eta-rx.sock".into()
+    }
+}
+const POLL: Duration = Duration::from_millis(200);
+const HISTORY: usize = 150; // 30 s at 5 polls/s
+const CYCLE_US: f64 = 500.0;
+const WIFI_WARNING: &str = "Wi-Fi is experimental on ETA v1: higher latency, possible dropouts. The receiver may need \
+`eta-rx --unpair` and `interface = wlan0`. Switch? (y/n)";
+
+/// Send one command line and read the one-line JSON reply. Every command,
+/// including controls, goes through here.
+fn command(socket: &str, cmd: &str) -> Result<Value, String> {
+    let mut s = UnixStream::connect(socket).map_err(|e| format!("{socket}: {e}"))?;
+    let t = Some(Duration::from_secs(1));
+    s.set_read_timeout(t).ok();
+    s.set_write_timeout(t).ok();
+    s.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| format!("write: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+    let v: Value = serde_json::from_str(line.trim()).map_err(|e| format!("bad reply: {e}"))?;
+    match v.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(v),
+        _ => Err(v.get("error").and_then(Value::as_str).unwrap_or("reply without \"ok\": true").to_string()),
+    }
+}
+
+/// The output-path picker: row 0 is "automatic", then the interfaces.
+struct Picker {
+    mode: String,
+    items: Vec<Value>,
+    sel: usize,
+    confirm: Option<String>, // interface awaiting a y/n (Wi-Fi)
+}
+
+/// The receiver's DAC picker: `outputs`, one row per playback device.
+struct Outputs {
+    items: Vec<Value>,
+    sel: usize,
+}
+
+/// The pairing popup (both roles): `peers` refreshed about once a second.
+struct Pairing {
+    peers: Result<Value, String>,
+    sel: usize,
+    confirm: Option<String>, // id of a `refused` device awaiting y/n
+    unpair_one: Option<String>, // receiver: id of a paired sender awaiting y/n to unpair just it
+    last: Instant,
+}
+
+const PAIR_NOTE: &str = "ids are device IDs (an address for older devices); with key-based pairing they become key fingerprints";
+
+struct App {
+    socket: String,
+    status: Result<Value, String>,
+    level: VecDeque<u64>, // buffered / level ms x 10
+    picker: Option<Picker>,
+    outputs: Option<Outputs>,
+    pairing: Option<Pairing>,
+    unpair_confirm: bool,
+    msg: Option<(String, bool)>, // text, is_error
+}
+
+impl App {
+    fn sender(&self) -> bool {
+        matches!(&self.status, Ok(v) if v.get("role").and_then(Value::as_str) == Some("sender"))
+    }
+
+    fn poll(&mut self) {
+        self.status = command(&self.socket, "status");
+        let l = match &self.status {
+            Ok(v) if self.sender() => num(v, &["level_ms"]).unwrap_or(0.0),
+            Ok(v) => num(v, &["stream", "buffered_ms"]).unwrap_or(0.0),
+            Err(_) => 0.0,
+        };
+        push(&mut self.level, (l * 10.0).max(0.0) as u64);
+        if self.pairing.as_ref().is_some_and(|p| p.last.elapsed() >= Duration::from_secs(1)) {
+            self.refresh_peers();
+        }
+    }
+
+    fn open_pairing(&mut self) {
+        self.pairing = Some(Pairing { peers: Err("loading".into()), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        self.refresh_peers();
+    }
+
+    fn refresh_peers(&mut self) {
+        let peers = command(&self.socket, "peers");
+        if let Some(p) = &mut self.pairing {
+            let n = peers.as_ref().ok().map_or(0, |v| seen(v).len());
+            p.sel = p.sel.min(n.saturating_sub(1));
+            p.peers = peers;
+            p.last = Instant::now();
+        }
+    }
+
+    /// What the other side is called, for prompts.
+    fn other(&self) -> &'static str {
+        if self.sender() { "receiver" } else { "sender" }
+    }
+
+    fn open_picker(&mut self) {
+        match command(&self.socket, "interfaces") {
+            Ok(v) => {
+                let items = v.get("interfaces").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mode = v.get("mode").and_then(Value::as_str).unwrap_or("auto").to_string();
+                let sel = if mode == "auto" { 0 } else { items.iter().position(|i| sget(i, "name") == mode).map_or(0, |p| p + 1) };
+                self.picker = Some(Picker { mode, items, sel, confirm: None });
+            }
+            Err(e) => self.msg = Some((format!("interfaces: {e}"), true)),
+        }
+    }
+
+    fn open_outputs(&mut self) {
+        match command(&self.socket, "outputs") {
+            Ok(v) => {
+                let items = v.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
+                let sel = items.iter().position(|i| i.get("current").and_then(Value::as_bool) == Some(true)).unwrap_or(0);
+                self.outputs = Some(Outputs { items, sel });
+            }
+            Err(e) => self.msg = Some((format!("outputs: {e}"), true)),
+        }
+    }
+
+    fn run(&mut self, cmd: &str, done: &str) {
+        self.msg = Some(match command(&self.socket, cmd) {
+            Ok(_) => (done.to_string(), false),
+            Err(e) => (format!("{cmd}: {e}"), true),
+        });
+        self.poll();
+        if self.pairing.is_some() {
+            self.refresh_peers();
+        }
+    }
+
+    fn pair_with(&mut self, id: &str) {
+        self.run(&format!("pair {id}"), &format!("paired with {id}"));
+    }
+
+    /// Returns true to quit.
+    fn key(&mut self, code: KeyCode) -> bool {
+        let yes = matches!(code, KeyCode::Char('y') | KeyCode::Char('Y'));
+        if self.unpair_confirm {
+            self.unpair_confirm = false;
+            if yes {
+                let done = if self.sender() { "unpaired: the next receiver to answer HELLO pairs" } else { "unpaired: the next sender to say HELLO pairs" };
+                self.run("unpair", done);
+            }
+            return false;
+        }
+        let is_sender = self.sender();
+        if let Some(p) = &mut self.pairing {
+            if let Some(id) = p.confirm.take() {
+                if yes {
+                    self.pair_with(&id);
+                }
+                return false;
+            }
+            if let Some(id) = p.unpair_one.take() {
+                if yes {
+                    self.run(&format!("unpair {id}"), &format!("unpaired {id}"));
+                }
+                return false;
+            }
+            let items: Vec<Value> = p.peers.as_ref().ok().map(seen).unwrap_or_default();
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.pairing = None,
+                KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(items.len().saturating_sub(1)),
+                KeyCode::Char('u') => self.unpair_confirm = true,
+                KeyCode::Enter => {
+                    if let Some(it) = items.get(p.sel) {
+                        let id = sget(it, "id");
+                        if sget(it, "status") == "refused" {
+                            p.confirm = Some(id);
+                        } else if sget(it, "status") != "paired" {
+                            self.pair_with(&id);
+                        } else if !is_sender {
+                            p.unpair_one = Some(id); // a receiver keeps several senders: unpair just this one
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if let Some(o) = &mut self.outputs {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.outputs = None,
+                KeyCode::Up | KeyCode::Char('k') => o.sel = o.sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => o.sel = (o.sel + 1).min(o.items.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    if let Some(it) = o.items.get(o.sel) {
+                        let (id, name) = (sget(it, "id"), sget(it, "name"));
+                        self.outputs = None;
+                        self.run(&format!("output {id}"), &format!("output: {name}"));
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if let Some(p) = &mut self.picker {
+            if let Some(name) = p.confirm.take() {
+                if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.picker = None;
+                    self.run(&format!("interface {name}"), &format!("switched to {name} (experimental)"));
+                }
+                return false;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.picker = None,
+                KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(p.items.len()),
+                KeyCode::Enter => {
+                    if p.sel == 0 {
+                        self.picker = None;
+                        self.run("interface auto", "automatic: wired Ethernet");
+                    } else {
+                        let it = &p.items[p.sel - 1];
+                        let name = sget(it, "name");
+                        if sget(it, "kind") == "wifi" {
+                            p.confirm = Some(name);
+                        } else {
+                            self.picker = None;
+                            self.run(&format!("interface {name}"), &format!("switched to {name}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('i') if self.sender() => self.open_picker(),
+            KeyCode::Char('o') if !self.sender() => self.open_outputs(),
+            KeyCode::Char('p') => self.open_pairing(),
+            KeyCode::Char('u') => self.unpair_confirm = true,
+            _ => {}
+        }
+        false
+    }
+}
+
+/// The `seen` list of a `peers` reply.
+/// The pairing popup's rows: devices heard lately, then paired senders not heard
+/// lately (a receiver pairs up to `max_paired` senders), so each can be unpaired.
+fn seen(v: &Value) -> Vec<Value> {
+    let mut rows: Vec<Value> = v.get("seen").and_then(Value::as_array).cloned().unwrap_or_default();
+    for p in v.get("paired_all").and_then(Value::as_array).into_iter().flatten() {
+        let id = sget(p, "id");
+        if !rows.iter().any(|r| sget(r, "id") == id) {
+            let mut row = p.clone();
+            row["status"] = "paired".into();
+            row["detail"] = "not heard lately".into();
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn push(q: &mut VecDeque<u64>, v: u64) {
+    if q.len() == HISTORY {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+fn get<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(v, |v, k| v.get(*k)).filter(|v| !v.is_null())
+}
+
+fn num(v: &Value, path: &[&str]) -> Option<f64> {
+    get(v, path).and_then(Value::as_f64)
+}
+
+fn sget(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// A field as display text: "—" when missing or null.
+fn txt(v: &Value, path: &[&str]) -> String {
+    match get(v, path) {
+        None => "—".into(),
+        Some(Value::String(s)) if s.is_empty() => "—".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => (if *b { "yes" } else { "no" }).into(),
+        Some(Value::Number(n)) if n.is_f64() => format!("{:.1}", n.as_f64().unwrap_or(0.0)),
+        Some(x) => x.to_string(),
+    }
+}
+
+fn kv(k: &str, v: String) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("{k:<12}"), Style::default().fg(Color::DarkGray)), Span::raw(v)])
+}
+
+fn boxed(title: &str) -> Block<'static> {
+    Block::default().borders(Borders::ALL).title(format!(" {title} "))
+}
+
+fn state_color(s: &str) -> Color {
+    match s {
+        "STREAMING" => Color::Green,
+        "IDLE" | "READY" => Color::Cyan,
+        "NO_DAC" | "UNPAIRED" | "DISCOVERING" | "PROBING" | "OPENING" | "CLOSING" => Color::Yellow,
+        "FAULT" => Color::Red,
+        _ => Color::Gray,
+    }
+}
+
+/// One timing value against the 500 µs cycle: green within ±50, yellow ±200, red beyond.
+fn timing_span(x: Option<f64>, w: usize) -> Span<'static> {
+    match x {
+        Some(x) => {
+            let d = x - CYCLE_US;
+            let c = if d.abs() <= 50.0 { Color::Green } else if d.abs() <= 200.0 { Color::Yellow } else { Color::Red };
+            Span::styled(format!("{:>w$}", format!("{x:.0} ({d:+.0})")), Style::default().fg(c))
+        }
+        None => Span::raw(format!("{:>w$}", "—")),
+    }
+}
+
+fn level_gauge(f: &mut Frame, area: Rect, title: &str, ms: Option<f64>) {
+    let color = match ms {
+        Some(m) if (40.0..=60.0).contains(&m) => Color::Green,
+        Some(m) if m > 10.0 => Color::Yellow,
+        Some(_) => Color::Red,
+        None => Color::DarkGray,
+    };
+    f.render_widget(
+        Gauge::default()
+            .block(boxed(title))
+            .gauge_style(Style::default().fg(color))
+            .ratio(ms.map(|m| (m / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0))
+            .label(ms.map(|m| format!("{m:.1} ms")).unwrap_or_else(|| "—".into())),
+        area,
+    );
+}
+
+
+fn header(f: &mut Frame, area: Rect, who: &str, state: &str, extra: String) {
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {who} "), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {state} "), Style::default().fg(Color::Black).bg(state_color(state))),
+            Span::raw(extra),
+        ])),
+        area,
+    );
+}
+
+fn footer(f: &mut Frame, area: Rect, app: &App, keys: &str) {
+    let line = match &app.msg {
+        Some((m, err)) => Line::from(vec![
+            Span::styled(format!(" {keys}   "), Style::default().fg(Color::DarkGray)),
+            Span::styled(m.clone(), Style::default().fg(if *err { Color::Red } else { Color::Green })),
+        ]),
+        None => Line::from(Span::styled(format!(" {keys}   {}", app.socket), Style::default().fg(Color::DarkGray))),
+    };
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw(f: &mut Frame, app: &App) {
+    match &app.status {
+        Err(e) => draw_disconnected(f, &app.socket, e),
+        Ok(v) if app.sender() => draw_sender(f, app, v),
+        Ok(v) => draw_receiver(f, app, v),
+    }
+    if let Some(p) = &app.picker {
+        draw_picker(f, p);
+    }
+    if let Some(o) = &app.outputs {
+        draw_outputs(f, o);
+    }
+    if let Some(p) = &app.pairing {
+        draw_pairing(f, app, p);
+    }
+    if app.unpair_confirm {
+        let o = app.other();
+        let next = if app.sender() { "The next receiver to answer HELLO pairs." } else { "The next sender to say HELLO pairs." };
+        let what = if app.sender() { format!("the paired {o}") } else { format!("every paired {o}") };
+        popup(f, 64, 5, "Unpair", vec![Line::from(format!("Forget {what}? {next}")), Line::from(""), Line::from("y = unpair, any other key = cancel")]);
+    }
+}
+
+/// Plain-language verdict for the receiver view.
+fn receiver_verdict(v: &Value) -> (String, Color) {
+    let state = txt(v, &["state"]);
+    let problems = ["gaps", "underruns", "late"].iter().filter_map(|k| num(v, &["counters", k])).sum::<f64>();
+    let running = get(v, &["stream", "output_running"]).and_then(Value::as_bool) == Some(true);
+    match state.as_str() {
+        "STREAMING" if running && problems == 0.0 => ("playing, no dropouts".into(), Color::Green),
+        "STREAMING" if running => (format!("playing, {problems:.0} glitch(es) since this stream started"), Color::Yellow),
+        "STREAMING" => ("starting: filling the buffer".into(), Color::Yellow),
+        "IDLE" => ("ready, nothing playing".into(), Color::Green),
+        "UNPAIRED" => ("no sender paired: press p, or start a sender".into(), Color::Yellow),
+        "NO_DAC" => ("no DAC: plug one in, or press o".into(), Color::Red),
+        _ => (state, Color::DarkGray),
+    }
+}
+
+fn draw_receiver(f: &mut Frame, app: &App, v: &Value) {
+    let [head, mid, gauge, spark, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(9),
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let spark = Rect { height: spark.height.min(8), ..spark };
+
+    let up = num(v, &["uptime_s"]).unwrap_or(0.0) as u64;
+    header(f, head, "eta-rx", &txt(v, &["state"]), format!("  {}  up {}:{:02}:{:02}", txt(v, &["name"]), up / 3600, up / 60 % 60, up % 60));
+
+    let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(mid);
+    let more = get(v, &["senders"]).and_then(Value::as_array).map_or(0, |a| a.len().saturating_sub(1));
+    let sender = match get(v, &["peer"]) {
+        Some(p) if !p.is_null() => {
+            let name = txt(v, &["peer", "name"]);
+            format!("{}{}", if name == "—" { txt(v, &["peer", "address"]) } else { name }, if more > 0 { format!("  (+{more} more paired)") } else { String::new() })
+        }
+        _ => "none paired".into(),
+    };
+    let bps = num(v, &["net", "bytes_per_s"]);
+    let mut link = vec![
+        kv("sender", sender),
+        kv("path", format!("{} ({})", txt(v, &["interface"]), txt(v, &["binding"]))),
+        kv("DAC", format!("{}{}", txt(v, &["dac", "name"]), if txt(v, &["dac", "output"]) == "simulated" { "  (simulated)" } else { "" })),
+    ];
+    if get(v, &["stream"]).is_some_and(|s| !s.is_null()) {
+        link.push(kv("format", format!("{} @ {} Hz", txt(v, &["stream", "format"]), txt(v, &["stream", "rate"]))));
+        link.push(kv("network", bps.map(|b| format!("{:.2} Mbit/s", b * 8.0 / 1e6)).unwrap_or_else(|| "—".into())));
+    }
+    f.render_widget(Paragraph::new(link).block(boxed("Link")), left);
+
+    let (verdict, colour) = receiver_verdict(v);
+    let mut health = vec![
+        Line::from(Span::styled(verdict, Style::default().fg(colour).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        kv("glitches", format!("gaps {}  underruns {}  late {}", txt(v, &["counters", "gaps"]), txt(v, &["counters", "underruns"]), txt(v, &["counters", "late"]))),
+    ];
+    if num(v, &["arrival_us", "count"]).unwrap_or(0.0) > 0.0 {
+        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(num(v, &["arrival_us", "p999"]), 0), Span::raw(" µs")]));
+    }
+    if let (Some(p), Some(r)) = (num(v, &["stream", "played_pos"]), num(v, &["stream", "rate"])) {
+        if r > 0.0 { let t = (p / r) as u64; health.push(kv("played", format!("{}:{:02}", t / 60, t % 60))); }
+    }
+    if let Some(vf) = get(v, &["verify"]).filter(|x| !x.is_null()) {   // --verify: the bit-perfect check
+        let bad = ["mismatches", "missing"].iter().any(|k| vf.get(*k).and_then(Value::as_f64).unwrap_or(0.0) > 0.0);
+        let synced = vf.get("synced").and_then(Value::as_bool) == Some(true);
+        health.push(Line::from(vec![
+            Span::styled(format!("{:<12}", "bit-perfect"), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                if bad { format!("NO: {} mismatched, {} missing", txt(v, &["verify", "mismatches"]), txt(v, &["verify", "missing"])) }
+                else if synced { format!("yes, {} frames checked", txt(v, &["verify", "checked"])) } else { "waiting for the test signal".into() },
+                Style::default().fg(if bad { Color::Red } else if synced { Color::Green } else { Color::Yellow }),
+            ),
+        ]));
+    }
+    f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
+
+    level_gauge(f, gauge, "Buffer (target 50 ms)", num(v, &["stream", "buffered_ms"]));
+
+    let b: Vec<u64> = app.level.iter().copied().collect();
+    f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
+
+    footer(f, foot, app, "q quit  o output  p pairing  u unpair");
+}
+
+
+/// Plain-language verdict for the sender view: what's happening, and whether it's clean.
+fn sender_verdict(v: &Value) -> (String, Color) {
+    let state = txt(v, &["state"]);
+    let problems = ["gaps", "underruns"].iter().filter_map(|k| num(v, &["rx", k])).sum::<f64>() + num(v, &["late_cycles"]).unwrap_or(0.0);
+    let running = get(v, &["rx", "output_running"]).and_then(Value::as_bool) == Some(true);
+    match state.as_str() {
+        "STREAMING" if running && problems == 0.0 => ("playing, no dropouts".into(), Color::Green),
+        "STREAMING" if running => (format!("playing, {problems:.0} glitch(es) since this stream started"), Color::Yellow),
+        "STREAMING" => ("starting: the receiver is filling its buffer".into(), Color::Yellow),
+        "READY" => ("connected, nothing playing".into(), Color::Green),
+        "PROBING" | "OPENING" => ("opening a stream".into(), Color::Yellow),
+        "CLOSING" => ("stopping".into(), Color::Yellow),
+        "DISCOVERING" if get(v, &["paths"]).and_then(Value::as_array).is_some_and(|p| p.is_empty()) =>
+            ("no network link: plug in a cable or join Wi-Fi".into(), Color::Red),
+        "DISCOVERING" => ("looking for the receiver".into(), Color::Yellow),
+        "FAULT" => ("lost the receiver; retrying".into(), Color::Red),
+        _ => (state, Color::DarkGray),
+    }
+}
+
+fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
+    let err = get(v, &["last_error"]).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let [head, errl, mid, gauge, spark, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(if err.is_some() { 1 } else { 0 }),
+        Constraint::Length(8),
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let spark = Rect { height: spark.height.min(8), ..spark };
+
+    let mode = txt(v, &["interface_mode"]);
+    header(f, head, if cfg!(windows) { "eta-send" } else { "etad" }, &txt(v, &["state"]), format!("  on {} ({})", txt(v, &["interface"]), if mode == "auto" { "automatic".into() } else { mode }));
+    if let Some(e) = err {
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" ⚠ {e}"), Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD))),
+            errl,
+        );
+    }
+
+    let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(mid);
+    let paired = get(v, &["paired"]).and_then(Value::as_bool) == Some(true);
+    let bp = get(v, &["bit_perfect"]).and_then(Value::as_bool) == Some(true);
+    let source = if let Some(src) = get(v, &["source"]).and_then(Value::as_str) { src.to_string() } // eta-send.exe names its source
+        else if get(v, &["playing"]).and_then(Value::as_bool) == Some(true) { "eta play".into() }
+        else if get(v, &["io_running"]).and_then(Value::as_bool) == Some(true) { "apps".into() } else { "idle".into() };
+    let wire = txt(v, &["wire_format"]);
+    let mut link = vec![
+        kv("receiver", if paired { format!("{}  ({})", txt(v, &["receiver"]), txt(v, &["dac"])) } else { "unpaired: press p".into() }),
+        kv("path", format!("{}{}", txt(v, &["interface"]), if get(v, &["failover"]).and_then(Value::as_bool) == Some(true) { ", failover on" } else { "" })),
+        kv("source", source),
+        Line::from(vec![
+            Span::styled(format!("{:<12}", "format"), Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} @ {} Hz{}", txt(v, &["device_format"]), txt(v, &["rate"]), if wire != "—" { format!(" → {wire}") } else { String::new() })),
+            Span::styled(if bp { "  bit-perfect" } else { "" }, Style::default().fg(Color::Green)),
+        ]),
+    ];
+    if get(v, &["driver"]).is_some() { // Windows: the ETA speaker driver's ring
+        link.push(kv("driver", format!("level {} ms, silent {}, resyncs {}", txt(v, &["driver", "level_ms"]), txt(v, &["driver", "silent"]), txt(v, &["driver", "resyncs"]))));
+    }
+    f.render_widget(Paragraph::new(link).block(boxed("Link")), left);
+
+    let (verdict, colour) = sender_verdict(v);
+    let a: Vec<f64> = get(v, &["rx", "arrival_us"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+    let mut health = vec![
+        Line::from(Span::styled(verdict, Style::default().fg(colour).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        kv("glitches", format!("gaps {}  underruns {}  late {}", txt(v, &["rx", "gaps"]), txt(v, &["rx", "underruns"]), txt(v, &["late_cycles"]))),
+        kv("clock", match num(v, &["ppm"]) { Some(p) => format!("{p:+.1} ppm vs the DAC"), None => "—".into() }),
+    ];
+    if a.iter().any(|x| *x != 0.0) {
+        health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(a.get(2).copied(), 0), Span::raw(" µs")]));
+    }
+    f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
+
+    level_gauge(f, gauge, "Buffer at receiver (target 50 ms)", num(v, &["level_ms"]));
+
+    let b: Vec<u64> = app.level.iter().copied().collect();
+    f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
+
+    footer(f, foot, app, "q quit  i output path  p pairing  u unpair");
+}
+
+/// A centred box over the frame.
+fn popup(f: &mut Frame, w: u16, h: u16, title: &str, lines: Vec<Line<'static>>) {
+    let a = f.area();
+    let (w, h) = (w.min(a.width), h.min(a.height));
+    let r = Rect { x: a.x + (a.width - w) / 2, y: a.y + (a.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed(title)), r);
+}
+
+fn draw_picker(f: &mut Frame, p: &Picker) {
+    let mut lines = Vec::new();
+    let row = |sel: bool, current: bool, text: String, note: String, note_color: Color| -> Line<'static> {
+        let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        Line::from(vec![
+            Span::styled(format!("{} {} ", if sel { "▶" } else { " " }, if current { "●" } else { "○" }), base),
+            Span::styled(text, base),
+            Span::styled(note, if sel { base } else { Style::default().fg(note_color) }),
+        ])
+    };
+    lines.push(row(p.sel == 0, p.mode == "auto", format!("{:<34}", "Automatic (wired Ethernet)"), String::new(), Color::DarkGray));
+    for (i, it) in p.items.iter().enumerate() {
+        let wifi = sget(it, "kind") == "wifi";
+        let link = it.get("link").and_then(Value::as_bool) == Some(true);
+        let current = p.mode != "auto" && sget(it, "name") == p.mode;
+        let active = it.get("selected").and_then(Value::as_bool) == Some(true);
+        let text = format!(
+            "{:<6} {:<22} {:<8} mtu {:<5}",
+            sget(it, "name"),
+            sget(it, "label"),
+            if wifi { "Wi-Fi" } else { "Ethernet" },
+            it.get("mtu").and_then(Value::as_u64).map(|m| m.to_string()).unwrap_or_else(|| "—".into())
+        );
+        let mut note = String::new();
+        if !link {
+            note.push_str(" no link");
+        }
+        if active {
+            note.push_str(" (in use)");
+        }
+        if wifi {
+            note.push_str(" experimental");
+        }
+        lines.push(row(p.sel == i + 1, current, text, note, if wifi { Color::Yellow } else { Color::DarkGray }));
+    }
+    lines.push(Line::from(""));
+    if p.confirm.is_some() {
+        lines.push(Line::from(Span::styled(WIFI_WARNING, Style::default().fg(Color::Yellow))));
+    } else {
+        lines.push(Line::from(Span::styled("↑↓ move   Enter select   Esc close", Style::default().fg(Color::DarkGray))));
+    }
+    let h = lines.len() as u16 + if p.confirm.is_some() { 4 } else { 2 };
+    popup(f, 84, h, "Output path", lines);
+}
+
+fn draw_outputs(f: &mut Frame, o: &Outputs) {
+    let mut lines = Vec::new();
+    if o.items.is_empty() {
+        lines.push(Line::from(Span::styled("no playback devices found", Style::default().fg(Color::Red))));
+    }
+    for (i, it) in o.items.iter().enumerate() {
+        let sel = i == o.sel;
+        let current = it.get("current").and_then(Value::as_bool) == Some(true);
+        let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {} ", if sel { "▶" } else { "·" }, if current { "●" } else { "○" }), base),   // not a space: wrapping trims those
+            Span::styled(format!("{:<28} ", sget(it, "name")), base),
+            Span::styled(sget(it, "id"), if sel { base } else { Style::default().fg(Color::DarkGray) }),
+            Span::styled(if current { "  (in use)" } else { "" }, if sel { base } else { Style::default().fg(Color::Green) }),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("↑↓ move   Enter switch (stops any stream; the sender re-opens)   Esc close",
+                                       Style::default().fg(Color::DarkGray))));
+    let h = lines.len() as u16 + 2;
+    popup(f, 84, h, "Output (DAC)", lines);
+}
+
+fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {
+    let gray = Style::default().fg(Color::DarkGray);
+    let mut lines = Vec::new();
+    match &p.peers {
+        Err(e) => lines.push(Line::from(Span::styled(format!("peers: {e}"), Style::default().fg(Color::Red)))),
+        Ok(v) => {
+            let paired = v.get("paired").filter(|x| !x.is_null());
+            let all = v.get("paired_all").and_then(Value::as_array).map_or(0, |a| a.len());
+            if all > 1 {
+                lines.push(Line::from(vec![
+                    Span::styled("paired with  ", gray),
+                    Span::styled(format!("{all} senders"), Style::default().fg(Color::Green)),
+                    Span::styled(format!(" (up to {}); the first to play has the DAC until it stops", txt(v, &["max_paired"])), gray),
+                ]));
+            } else {
+            lines.push(match paired {
+                Some(d) => {
+                    let name = sget(d, "name");
+                    Line::from(vec![
+                        Span::styled("paired with  ", gray),
+                        Span::styled(if name.is_empty() { "(unknown)".into() } else { name }, Style::default().fg(Color::Green)),
+                        Span::styled(format!("  {}", sget(d, "id")), gray),
+                    ])
+                }
+                None => Line::from(Span::styled("not paired", Style::default().fg(Color::Yellow))),
+            });
+            }
+            lines.push(Line::from(""));
+            let items = seen(v);
+            if items.is_empty() {
+                lines.push(Line::from(Span::styled(format!("(no {} heard in the last 60 s)", if app.sender() { "receivers" } else { "senders" }), gray)));
+            }
+            for (i, it) in items.iter().enumerate() {
+                let sel = i == p.sel;
+                let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+                let status = sget(it, "status");
+                let color = match status.as_str() { "paired" => Color::Green, "available" => Color::Yellow, "refused" => Color::Red, _ => Color::Gray };
+                let name = sget(it, "name");
+                let ago = it.get("last_seen_s").and_then(Value::as_f64).map(|s| format!("{s:.0}s ago")).unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", if sel { "▶" } else { "·" }), base),   // not a space: the popup trims leading whitespace
+                    Span::styled(format!("{:<24.24} {:<22.22} {:<20.20} ", if name.is_empty() { "(unknown)".into() } else { name }, sget(it, "detail"), sget(it, "id")), base),
+                    Span::styled(format!("{status:<10}"), if sel { base } else { Style::default().fg(color) }),
+                    Span::styled(format!("{ago:>8}"), if sel { base } else { gray }),
+                ]));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    if let Some(id) = &p.unpair_one {
+        lines.push(Line::from(Span::styled(format!("Unpair {id}? The other paired senders stay. (y/n)"), Style::default().fg(Color::Yellow))));
+    } else if p.confirm.is_some() {
+        lines.push(Line::from(Span::styled(
+            format!("That {} is paired with someone else: unpair it there too, or it will keep refusing. Pair anyway? (y/n)", app.other()),
+            Style::default().fg(Color::Yellow),
+        )));
+    } else {
+        if let Some((m, err)) = &app.msg {
+            lines.push(Line::from(Span::styled(m.clone(), Style::default().fg(if *err { Color::Red } else { Color::Green }))));
+        }
+        lines.push(Line::from(Span::styled(
+            if app.sender() { "↑↓ move   Enter pair   u unpair   Esc close" } else { "↑↓ move   Enter pair (or unpair a paired one)   u unpair all   Esc close" },
+            gray,
+        )));
+    }
+    lines.push(Line::from(Span::styled(PAIR_NOTE, gray)));
+    let h = lines.len() as u16 + if p.confirm.is_some() || p.unpair_one.is_some() { 4 } else { 2 };
+    popup(f, 96, h, "Pairing", lines);
+}
+
+fn draw_disconnected(f: &mut Frame, socket: &str, why: &str) {
+    let area = f.area();
+    let h = 7.min(area.height);
+    let box_area = Rect { x: area.x, y: area.y + area.height.saturating_sub(h) / 2, width: area.width, height: h };
+    let who = if socket.contains("etad") { "etad" } else if socket.contains("eta-send") { "eta-send" } else { "eta-rx" };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(format!("not connected: {why}"), Style::default().fg(Color::Yellow))),
+            Line::from(""),
+            Line::from(format!("Is {who} running? Socket: {socket}")),
+            Line::from("Retrying.   q quits"),
+        ])
+        .alignment(Alignment::Center)
+        .block(boxed("eta-tui")),
+        box_area,
+    );
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  default socket: {}", default_socket()
+    );
+    std::process::exit(2)
+}
+
+/// A terminal colour as SVG hex (a dark-theme palette).
+fn hex(c: Color, fg: bool) -> String {
+    match c {
+        Color::Reset => (if fg { "#d4d4d4" } else { "#1e1e1e" }).into(),
+        Color::Black => "#000000".into(),
+        Color::Red | Color::LightRed => "#f14c4c".into(),
+        Color::Green | Color::LightGreen => "#23d18b".into(),
+        Color::Yellow | Color::LightYellow => "#e5c07b".into(),
+        Color::Blue | Color::LightBlue => "#3b8eea".into(),
+        Color::Magenta | Color::LightMagenta => "#d670d6".into(),
+        Color::Cyan | Color::LightCyan => "#29b8db".into(),
+        Color::Gray => "#cccccc".into(),
+        Color::DarkGray => "#7a7a7a".into(),
+        Color::White => "#f0f0f0".into(),
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Color::Indexed(_) => "#aaaaaa".into(),
+    }
+}
+
+/// The frame as an SVG picture (README screenshots: `--svg out.svg`).
+fn frame_svg(buf: &ratatui::buffer::Buffer) -> String {
+    let (cw, ch) = (9.0_f64, 19.0_f64);
+    let (w, h) = (buf.area.width as f64 * cw + 24.0, buf.area.height as f64 * ch + 24.0);
+    let mut o = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n\
+<rect width=\"100%\" height=\"100%\" rx=\"8\" fill=\"#1e1e1e\"/>\n\
+<g font-family=\"Menlo, Consolas, 'DejaVu Sans Mono', monospace\" font-size=\"15\" xml:space=\"preserve\">\n");
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let c0 = &buf[(x, y)];
+            let (fg, bg, bold) = (c0.fg, c0.bg, c0.modifier.contains(Modifier::BOLD));
+            let mut run = String::new();
+            let start = x;
+            while x < buf.area.width {
+                let c = &buf[(x, y)];
+                if c.fg != fg || c.bg != bg || c.modifier.contains(Modifier::BOLD) != bold { break; }
+                run.push_str(c.symbol());
+                x += 1;
+            }
+            let (px, py, n) = (12.0 + start as f64 * cw, 12.0 + y as f64 * ch, (x - start) as f64);
+            if bg != Color::Reset {
+                o += &format!("<rect x=\"{px}\" y=\"{py}\" width=\"{}\" height=\"{ch}\" fill=\"{}\"/>\n", n * cw, hex(bg, false));
+            }
+            if run.trim().is_empty() { continue; }
+            let esc = run.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            // one x per character: every glyph on the terminal grid, whatever the font's own width
+            let xs: Vec<String> = (0..run.chars().count()).map(|i| format!("{:.1}", px + i as f64 * cw)).collect();
+            o += &format!("<text x=\"{}\" y=\"{}\" fill=\"{}\"{}>{esc}</text>\n",
+                xs.join(" "), py + ch * 0.75, hex(fg, true), if bold { " font-weight=\"bold\"" } else { "" });
+            let _ = n;
+        }
+    }
+    o + "</g>\n</svg>\n"
+}
+
+fn print_frame(app: &App, svg: Option<&str>) -> std::io::Result<()> {
+    let mut t = Terminal::new(TestBackend::new(110, 24))?;
+    t.draw(|f| draw(f, app))?;
+    let buf = t.backend().buffer();
+    if let Some(path) = svg {
+        return std::fs::write(path, frame_svg(buf));
+    }
+    let mut out = std::io::stdout().lock();
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if writeln!(out, "{}", line.trim_end()).is_err() {
+            break; // reader went away (e.g. `| head`): not an error
+        }
+    }
+    Ok(())
+}
+
+fn main() -> std::io::Result<()> {
+    let mut socket = default_socket();
+    let (mut once, mut once_picker, mut once_pairing, mut once_outputs) = (false, false, false, false);
+    let (mut svg, mut wait): (Option<String>, f64) = (None, 0.0);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--socket" => socket = args.next().unwrap_or_else(|| usage()),
+            "--once" => once = true,
+            "--once-picker" => once_picker = true,
+            "--once-pairing" => once_pairing = true,
+            "--once-outputs" => once_outputs = true,
+            "--svg" => { svg = Some(args.next().unwrap_or_else(|| usage())); once = true; }
+            "--wait" => wait = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            _ => usage(),
+        }
+    }
+    let mut app = App {
+        socket,
+        status: Err("not polled yet".into()),
+        level: VecDeque::new(),
+        picker: None,
+        outputs: None,
+        pairing: None,
+        unpair_confirm: false,
+        msg: None,
+    };
+    app.poll();
+    let until = Instant::now() + Duration::from_secs_f64(wait);   // --wait: fill the history graph first
+    while Instant::now() < until {
+        std::thread::sleep(POLL);
+        app.poll();
+    }
+
+    if once || once_picker || once_pairing || once_outputs {
+        if once_outputs {
+            app.open_outputs();
+        }
+        if once_picker {
+            app.open_picker();
+        }
+        if once_pairing {
+            app.open_pairing();
+        }
+        if svg.is_some() {
+            // a picture shows where a real install connects, not a test socket
+            app.socket = if app.sender() { default_socket() } else { "/run/eta-rx/eta-rx.sock".into() };
+        }
+        return print_frame(&app, svg.as_deref());
+    }
+
+    let mut terminal = ratatui::init();
+    let result = (|| -> std::io::Result<()> {
+        let mut last = Instant::now();
+        loop {
+            terminal.draw(|f| draw(f, &app))?;
+            if event::poll(POLL.saturating_sub(last.elapsed()))? {
+                if let Event::Key(k) = event::read()? {
+                    if k.kind == KeyEventKind::Press && app.key(k.code) {
+                        return Ok(());
+                    }
+                }
+            }
+            if last.elapsed() >= POLL {
+                app.poll();
+                last = Instant::now();
+            }
+        }
+    })();
+    ratatui::restore();
+    result
+}

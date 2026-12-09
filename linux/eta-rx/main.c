@@ -1,0 +1,190 @@
+/* eta-rx: the receiver (design item 17). SPDX-License-Identifier: MIT */
+#include "rx.h"
+#include "eta_conf.h"
+#include <errno.h>
+#include <getopt.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+struct rx rx = { .cfg_mu = PTHREAD_MUTEX_INITIALIZER, .snap_mu = PTHREAD_MUTEX_INITIALIZER };
+
+uint64_t rx_mono(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static volatile int stop;
+static void on_signal(int sig) { (void)sig; stop = 1; }
+
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_N };
+static eta_conf_kv conf[K_N] = {
+    [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
+    [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
+    [K_POLL_CPU] = { "poll_cpu", "", "3" },      [K_IRQ_CPU] = { "irq_cpu", "", "2" },   /* irq_cpu: read by eta-tune */
+    [K_FAIR] = { "fair_server_ns", "", "" },     [K_SIM_PPM] = { "sim_ppm", "", "0" },
+    [K_STATE_DIR] = { "state_dir", "", "/var/lib/eta-rx" },
+    [K_DNSSD] = { "dnssd", "", "on" },   /* SPEC 2.6 announcement: on or off */
+};
+
+static bool read_line(const char *path, char *buf, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = fgets(buf, (int)cap, f) != NULL;
+    fclose(f);
+    buf[strcspn(buf, "\n")] = 0;
+    return ok;
+}
+
+/* Is cpu in a list like "2-3,5"? */
+static bool in_cpulist(const char *list, int cpu)
+{
+    for (const char *p = list; *p;) {
+        char *e;
+        long a = strtol(p, &e, 10), b = a;
+        if (e == p) break;
+        if (*e == '-') b = strtol(e + 1, &e, 10);
+        if (cpu >= a && cpu <= b) return true;
+        p = *e == ',' ? e + 1 : e;
+    }
+    return false;
+}
+
+/* Busy mode needs the real-time setup (design: Receiver, real-time setup). */
+static bool busy_checks(int cpu)
+{
+    bool ok = true;
+    char buf[256];
+    struct utsname u;
+    uname(&u);
+    if (!strstr(u.version, "PREEMPT_RT")) { fprintf(stderr, "eta-rx: kernel is not PREEMPT_RT (uname -v: %s)\n", u.version); ok = false; }
+    if (!read_line("/proc/sys/kernel/sched_rt_runtime_us", buf, sizeof buf) || strcmp(buf, "-1")) {
+        fprintf(stderr, "eta-rx: real-time throttling is on (kernel.sched_rt_runtime_us must be -1; eta-tune sets it)\n");
+        ok = false;
+    }
+    if (!read_line("/sys/devices/system/cpu/isolated", buf, sizeof buf) || !in_cpulist(buf, cpu)) {
+        fprintf(stderr, "eta-rx: poll_cpu %d is not isolated (add isolcpus=%d nohz_full=%d rcu_nocbs=%d to the boot line)\n", cpu, cpu, cpu, cpu);
+        ok = false;
+    }
+    int maj = 0, min = 0;
+    sscanf(u.release, "%d.%d", &maj, &min);
+    if (maj > 6 || (maj == 6 && min >= 12)) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/kernel/debug/sched/fair_server/cpu%d/runtime", cpu);
+        if (!read_line(path, buf, sizeof buf)) {
+            fprintf(stderr, "eta-rx: can't read %s (debugfs needed on kernel 6.12+; eta-tune mounts it)\n", path);
+            ok = false;
+        } else if (conf[K_FAIR].value[0] && strcmp(buf, conf[K_FAIR].value)) {
+            fprintf(stderr, "eta-rx: fair server runtime is %s, config wants %s (run eta-tune)\n", buf, conf[K_FAIR].value);
+            ok = false;
+        }
+    }
+    if (!ok) fprintf(stderr, "eta-rx: refusing busy mode. For development, set mode = sleep in the config.\n");
+    return ok;
+}
+
+static void usage(void)
+{
+    fprintf(stderr,
+        "usage: eta-rx [--config <path>] [--no-alsa] [--verify] [--seconds <n>] [--status-socket <path>] [--foreground]\n"
+        "       eta-rx --status | --unpair [--config <path>]\n");
+    exit(2);
+}
+
+int main(int argc, char **argv)
+{
+    static const struct option o[] = {
+        { "config", 1, 0, 'c' }, { "status", 0, 0, 's' }, { "unpair", 0, 0, 'u' }, { "verify", 0, 0, 'v' },
+        { "no-alsa", 0, 0, 'n' }, { "foreground", 0, 0, 'f' }, { "seconds", 1, 0, 'S' }, { "status-socket", 1, 0, 'k' },
+        { 0, 0, 0, 0 },
+    };
+    const char *config = "/etc/eta-rx.conf", *sock = "/run/eta-rx/eta-rx.sock";
+    bool status = false, unpair = false, no_alsa = false;
+    double seconds = 0;
+    int c;
+    while ((c = getopt_long(argc, argv, "", o, NULL)) != -1) {
+        switch (c) {
+        case 'c': config = optarg; break;
+        case 's': status = true; break;
+        case 'u': unpair = true; break;
+        case 'v': rx.verify = true; break;
+        case 'n': no_alsa = true; break;
+        case 'f': break;   /* always runs in the foreground; systemd supervises it */
+        case 'S': seconds = strtod(optarg, NULL); break;
+        case 'k': sock = optarg; break;
+        default: usage();
+        }
+    }
+    if (optind != argc) usage();
+    if (status) return status_query(sock, "status");
+
+    int r = eta_conf_load(config, conf, K_N);
+    if (r) {
+        fprintf(stderr, "eta-rx: config %s: %s\n", config, r == -EINVAL ? "invalid" : strerror(-r));
+        return 1;
+    }
+    if (unpair) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/peer", conf[K_STATE_DIR].value);
+        if (unlink(path) && errno != ENOENT) { perror(path); return 1; }
+        printf("eta-rx: pairing cleared; the next sender to say HELLO pairs\n");
+        return 0;
+    }
+    if (!conf[K_IFACE].value[0]) { fprintf(stderr, "eta-rx: set interface = <name> in %s\n", config); return 1; }
+    if (!conf[K_NAME].value[0] && gethostname(conf[K_NAME].value, sizeof conf[K_NAME].value - 1)) strcpy(conf[K_NAME].value, "eta-rx");
+    rx.busy = !strcmp(conf[K_MODE].value, "busy");
+    if (!rx.busy && strcmp(conf[K_MODE].value, "sleep")) { fprintf(stderr, "eta-rx: mode must be busy or sleep\n"); return 1; }
+    int cpu = atoi(conf[K_POLL_CPU].value);
+    if (rx.busy && !busy_checks(cpu)) return 1;
+    rx.sim_ppm = strtod(conf[K_SIM_PPM].value, NULL);
+    rx.alsa_device = conf[K_ALSA].value;
+    rx.ifname = conf[K_IFACE].value;
+    rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;
+    rx.sink = no_alsa ? &sim_sink : &alsa_sink;
+
+    /* Allocate everything, then lock it in memory: the polling thread never faults. */
+    if (ring_alloc(&rx.ring)) { fprintf(stderr, "eta-rx: out of memory\n"); return 1; }
+    if (net_open(&rx.net, rx.ifname)) return 1;
+    if (mlockall(MCL_CURRENT | MCL_FUTURE)) fprintf(stderr, "eta-rx: warning: mlockall: %s\n", strerror(errno));
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    if (rx.busy) {   /* polling thread: SCHED_FIFO 80 on the isolated core; the helper stays off it */
+        struct sched_param sp = { .sched_priority = 80 };
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        pthread_attr_setinheritsched(&at, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&at, SCHED_FIFO);
+        pthread_attr_setschedparam(&at, &sp);
+        pthread_attr_setaffinity_np(&at, sizeof set, &set);
+        cpu_set_t rest;
+        sched_getaffinity(0, sizeof rest, &rest);
+        CPU_CLR(cpu, &rest);
+        sched_setaffinity(0, sizeof rest, &rest);
+    }
+    setenv("AVAHI_COMPAT_NOWARN", "1", 0);   /* Avahi's dns_sd.h layer (dnssd.c) otherwise warns on every start */
+    pthread_t poll;
+    if ((r = pthread_create(&poll, &at, poll_main, NULL))) {
+        fprintf(stderr, "eta-rx: polling thread: %s%s\n", strerror(r), r == EPERM ? " (needs CAP_SYS_NICE)" : "");
+        return 1;
+    }
+    int code = helper_run(conf[K_NAME].value, conf[K_STATE_DIR].value, seconds, sock, &stop);
+    atomic_store(&rx.quit, true);
+    pthread_join(poll, NULL);
+    unlink(sock);
+    return code;
+}

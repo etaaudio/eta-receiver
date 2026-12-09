@@ -1,0 +1,19 @@
+[package]
+name = "eta-tui"
+version = "0.1.0"
+edition = "2021"
+# Debian 13 ships Rust 1.85; resolver 3 picks dependency versions that build with it.
+rust-version = "1.85"
+resolver = "3"
+license = "MIT"
+description = "Terminal status view for eta-rx, etad and eta-send (reads their status sockets)"
+
+[dependencies]
+ratatui = "0.29"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
+
+[profile.release]
+strip = true

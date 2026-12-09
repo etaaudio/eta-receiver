@@ -1,0 +1,25 @@
+# Build outputs
+/linux/eta-send/eta-send
+/linux/eta-send/eta-send-mac
+/linux/eta-rx/eta-rx
+/linux/eta-hwstamp
+/tools/eta-mkfile
+/tools/eta-tui/target/
+/mac/build/
+*.o
+*.dSYM/
+.DS_Store
+
+# Design-review working files (kept locally, not part of the project)
+/comprehension_report.md
+/concepts_brief.md
+/critic_report.md
+/design_draft.md
+/implementation_readiness_report.md
+/intermediate_zoom_out_report.md
+/protocol_research.md
+/re_review_report.md
+/zoom_out_report.md
+/docs/designs/wavefield_transport.md
+/docs/designs/wavefield_transport_design.rev1.md
+/docs/designs/wavefield_transport_design.rev2.md

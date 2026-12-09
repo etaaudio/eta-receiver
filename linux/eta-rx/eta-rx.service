@@ -1,0 +1,25 @@
+# Design item 27. Installed to /etc/systemd/system/eta-rx.service by setup-receiver.sh.
+[Unit]
+Description=ETA receiver
+After=network.target sound.target
+Wants=network.target
+
+[Service]
+Type=simple
+# '+': eta-tune runs as root to apply the real-time and network settings.
+ExecStartPre=+/usr/lib/eta/eta-tune
+ExecStart=/usr/bin/eta-rx --foreground
+User=eta
+Group=audio
+SupplementaryGroups=eta
+RuntimeDirectory=eta-rx
+StateDirectory=eta-rx
+AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
