@@ -91,7 +91,7 @@ def receiver_status():
         "ok": True, "version": 1, "role": "receiver", "uptime_s": round(t, 1), "state": "STREAMING",
         "name": "eta-rx", "interface": "eth0", "mtu": 1500,
         "peer": {"mac": "aa:bb:cc:dd:ee:ff", "name": "Studio-Mac-mini"},
-        "dac": {"name": "USB Audio DAC", "output": "alsa"}, "binding": "raw",
+        "dac": {"name": "USB Audio DAC", "output": "alsa"}, "binding": "raw", "buffer_ms": 50,
         "stream": {
             "generation": 52573, "format": "S32_LE", "rate": rate, "max_packet": 1500,
             "packets_per_cycle": 1, "played_pos": played, "committed_pos": played + 882,
@@ -139,7 +139,16 @@ def handle(cmd):
     if r is not None:
         return r
     if role == "receiver":
-        return receiver_status() if cmd == "status" else {"ok": False, "error": "unknown command"}
+        if cmd == "status":
+            return receiver_status()
+        if cmd == "outputs":   # the DAC picker (o)
+            return {"ok": True, "current": "hw:CARD=DAC,DEV=0", "dac": "USB Audio DAC", "outputs": [
+                {"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "card": 2, "current": True},
+                {"id": "hw:CARD=Headphones,DEV=0", "name": "bcm2835 Headphones", "card": 0, "current": False},
+                {"id": "hw:CARD=vc4hdmi0,DEV=0", "name": "vc4-hdmi-0", "card": 1, "current": False}]}
+        if cmd.startswith("buffer "):
+            return {"ok": True}
+        return {"ok": False, "error": "unknown command"}
     if cmd == "status":
         return sender_status()
     if cmd == "interfaces":

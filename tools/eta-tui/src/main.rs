@@ -272,7 +272,7 @@ impl App {
                 KeyCode::Enter => {
                     if p.sel == 0 {
                         self.picker = None;
-                        self.run("interface auto", "automatic: wired Ethernet");
+                        self.run("interface auto", "automatic: wired first, then Wi-Fi");
                     } else {
                         let it = &p.items[p.sel - 1];
                         let name = sget(it, "name");
@@ -642,7 +642,7 @@ fn draw_picker(f: &mut Frame, p: &Picker) {
             Span::styled(note, if sel { base } else { Style::default().fg(note_color) }),
         ])
     };
-    lines.push(row(p.sel == 0, p.mode == "auto", format!("{:<34}", "Automatic (wired Ethernet)"), String::new(), Color::DarkGray));
+    lines.push(row(p.sel == 0, p.mode == "auto", format!("{:<34}", "Automatic (wired first, then Wi-Fi)"), String::new(), Color::DarkGray));
     for (i, it) in p.items.iter().enumerate() {
         let wifi = sget(it, "kind") == "wifi";
         let link = it.get("link").and_then(Value::as_bool) == Some(true);
@@ -688,7 +688,7 @@ fn draw_buffer_pick(f: &mut Frame, app: &App, sel: usize) {
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Bigger rides out network stalls; smaller lowers latency. The Mac reports it to apps.",
+    lines.push(Line::from(Span::styled("Bigger rides out network stalls; smaller lowers latency.",
                                        Style::default().fg(Color::DarkGray))));
     lines.push(Line::from(Span::styled("↑↓ move   Enter set (the stream restarts at the new level)   Esc close", Style::default().fg(Color::DarkGray))));
     let h = lines.len() as u16 + 2;
@@ -808,7 +808,7 @@ fn draw_disconnected(f: &mut Frame, socket: &str, why: &str) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  default socket: {}", default_socket()
+        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  default socket: {}", default_socket()
     );
     std::process::exit(2)
 }
@@ -887,7 +887,7 @@ fn print_frame(app: &App, svg: Option<&str>) -> std::io::Result<()> {
 
 fn main() -> std::io::Result<()> {
     let mut socket = default_socket();
-    let (mut once, mut once_picker, mut once_pairing, mut once_outputs) = (false, false, false, false);
+    let (mut once, mut once_picker, mut once_pairing, mut once_outputs, mut once_buffer) = (false, false, false, false, false);
     let (mut svg, mut wait): (Option<String>, f64) = (None, 0.0);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -897,6 +897,7 @@ fn main() -> std::io::Result<()> {
             "--once-picker" => once_picker = true,
             "--once-pairing" => once_pairing = true,
             "--once-outputs" => once_outputs = true,
+            "--once-buffer" => once_buffer = true,
             "--svg" => { svg = Some(args.next().unwrap_or_else(|| usage())); once = true; }
             "--wait" => wait = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
@@ -920,7 +921,10 @@ fn main() -> std::io::Result<()> {
         app.poll();
     }
 
-    if once || once_picker || once_pairing || once_outputs {
+    if once || once_picker || once_pairing || once_outputs || once_buffer {
+        if once_buffer {
+            app.key(KeyCode::Char('b'));
+        }
         if once_outputs {
             app.open_outputs();
         }
