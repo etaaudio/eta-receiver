@@ -84,7 +84,7 @@ def pair_cmd(cmd):
 
 def receiver_status():
     t = time.monotonic() - t0
-    rate = 44100
+    rate = 96000
     played = int(t * rate)
     packets = int(t * 2000)
     return {
@@ -93,7 +93,7 @@ def receiver_status():
         "peer": {"mac": "aa:bb:cc:dd:ee:ff", "name": "Studio-Mac-mini"},
         "dac": {"name": "USB Audio DAC", "output": "alsa"}, "binding": "raw", "buffer_ms": 50,
         "stream": {
-            "generation": 52573, "format": "S32_LE", "rate": rate, "max_packet": 1500,
+            "generation": 52573, "format": "S24_3LE", "rate": rate, "max_packet": 1500,
             "packets_per_cycle": 1, "played_pos": played, "committed_pos": played + 882,
             "output_delay_frames": 882, "ring_level_frames": 1323,
             "buffered_ms": round(50 + 3 * math.sin(t / 3) + random.uniform(-0.5, 0.5), 2),
@@ -101,7 +101,7 @@ def receiver_status():
         },
         "net": {"packets_per_s": 2000.0, "bytes_per_s": round(400000 + random.uniform(-2000, 2000), 1)},
         "counters": {
-            "packets": packets, "bytes": packets * 200, "gaps": int(t // 20), "late": 0, "too_far": 0,
+            "packets": packets, "bytes": packets * 200, "gaps": int(t // 60), "late": 0, "too_far": 0,
             "underruns": 0, "sw_timestamps": packets, "wrong_generation": 0, "missing_cycles": int(t // 20),
         },
         "arrival_us": {"p50": 500, "p99": 520, "p999": 560, "max": 830, "count": packets},
@@ -119,12 +119,17 @@ def sender_status():
         "state": "STREAMING" if ok else "FAULT", "interface": sender["iface"], "interface_mode": sender["mode"],
         "paired": sender["paired"], "peer": "02:00:00:00:00:3e" if sender["paired"] else "",
         "receiver": "eta-rx", "dac": "USB Audio DAC",
-        "device_format": "float", "rate": 44100, "io_running": True, "playing": False, "bit_perfect": False,
-        "wire_format": "S32_LE" if ok else "", "max_packet": 1500, "packets_per_cycle": 1, "generation": 37032,
+        "device_format": "S24_3", "rate": 96000, "io_running": True, "playing": True, "bit_perfect": True,
+        "cycle_us": 500, "cycle_setting_us": 500, "buffer_ms": 50,
+        "player": {"state": "playing", "track": "03 - Blue in Green.flac", "index": 3, "count": 9, "format": "S24_3",
+                   "rate": 96000, "position_s": round(61.2 + t, 1), "duration_s": 337.0, "bit_perfect": True},
+        "rx_outputs": [{"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "current": True},
+                       {"id": "hw:CARD=Headphones,DEV=0", "name": "bcm2835 Headphones", "current": False}],
+        "wire_format": "S24_3LE" if ok else "", "max_packet": 1500, "packets_per_cycle": 1, "generation": 37032,
         "ppm": round(12.6 + math.sin(t / 5), 2), "level_ms": round(50 + 2 * math.sin(t / 3), 2),
-        "gaps": 0, "late_cycles": int(t // 30), "underruns": 0, "packets": int(t * 2000) if ok else 0,
+        "gaps": 0, "late_cycles": int(t // 90), "underruns": 0, "packets": int(t * 2000) if ok else 0,
         "overwrites": 0, "late_io": 0, "dropped": 0,
-        "rx": {"state": 2 if ok else 1, "output_running": ok, "played_pos": int(t * 44100), "output_delay": 3840,
+        "rx": {"state": 2 if ok else 1, "output_running": ok, "played_pos": int(t * 96000), "output_delay": 3840,
                "ring_level": 1323, "gaps": 0, "late": 0, "too_far": 0, "underruns": 0, "sw_timestamps": int(t * 2000),
                "wrong_generation": 0, "arrival_us": [490, 540, 620, 1390], "write_us": [490, 520, 560, 1726]},
         "future_field": "clients must ignore this",

@@ -894,7 +894,7 @@ fn draw_disconnected(f: &mut Frame, socket: &str, why: &str) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  default socket: {}", default_socket()
+        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  --once-cycle    the same, with the sender's cycle picker open\n  default socket: {}", default_socket()
     );
     std::process::exit(2)
 }
@@ -973,7 +973,7 @@ fn print_frame(app: &App, svg: Option<&str>) -> std::io::Result<()> {
 
 fn main() -> std::io::Result<()> {
     let mut socket = default_socket();
-    let (mut once, mut once_picker, mut once_pairing, mut once_outputs, mut once_buffer) = (false, false, false, false, false);
+    let (mut once, mut once_picker, mut once_pairing, mut once_outputs, mut once_buffer, mut once_cycle) = (false, false, false, false, false, false);
     let (mut svg, mut wait): (Option<String>, f64) = (None, 0.0);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -984,6 +984,7 @@ fn main() -> std::io::Result<()> {
             "--once-pairing" => once_pairing = true,
             "--once-outputs" => once_outputs = true,
             "--once-buffer" => once_buffer = true,
+            "--once-cycle" => once_cycle = true,
             "--svg" => { svg = Some(args.next().unwrap_or_else(|| usage())); once = true; }
             "--wait" => wait = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
@@ -1008,9 +1009,12 @@ fn main() -> std::io::Result<()> {
         app.poll();
     }
 
-    if once || once_picker || once_pairing || once_outputs || once_buffer {
+    if once || once_picker || once_pairing || once_outputs || once_buffer || once_cycle {
         if once_buffer {
             app.key(KeyCode::Char('b'));
+        }
+        if once_cycle {
+            app.key(KeyCode::Char('c'));
         }
         if once_outputs {
             app.open_outputs();
