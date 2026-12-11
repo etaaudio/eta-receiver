@@ -68,6 +68,10 @@ static void caps(eta_caps *c)
         snprintf(rx.dac_name, sizeof rx.dac_name, "%s", name);
         free(name);
     }
+    /* dac_label names what Linux can't see, such as the DAC on an S/PDIF HAT's output; it
+     * belongs to the configured device, so a DAC picked in eta-tui shows its own name. */
+    if (rx.dac_name[0] && rx.dac_label && rx.dac_label[0] && rx.alsa_config && !strcmp(rx.alsa_device, rx.alsa_config))
+        snprintf(rx.dac_name, sizeof rx.dac_name, "%s", rx.dac_label);
     snd_pcm_close(h);
 }
 

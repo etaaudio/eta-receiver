@@ -45,6 +45,7 @@ test:
 install: all
 	[ -n "$(DESTDIR)" ] || sh migrate.sh
 	install -D -m 0755 eta-rx/eta-rx $(DESTDIR)/usr/bin/eta-rx
+	install -D -m 0755 eta-setup $(DESTDIR)/usr/bin/eta-setup
 	install -D -m 0755 eta-tune $(DESTDIR)/usr/lib/eta/eta-tune
 	install -D -m 0755 eta-hwstamp $(DESTDIR)/usr/lib/eta/eta-hwstamp
 	install -D -m 0755 migrate.sh $(DESTDIR)/usr/lib/eta/migrate.sh

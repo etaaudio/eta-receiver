@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -35,6 +35,7 @@ static eta_conf_kv conf[K_N] = {
     [K_DNSSD] = { "dnssd", "", "on" },   /* SPEC 2.6 announcement: on or off */
     [K_BUFFER] = { "buffer_ms", "", "50" },   /* SPEC 1.4: the buffer level, 10..500 ms */
     [K_REMOTE] = { "remote_control", "", "on" },   /* SPEC 7.4: paired senders may change buffer and device */
+    [K_LABEL] = { "dac_label", "", "" },   /* the DAC's name for senders, e.g. the DAC behind an S/PDIF output */
 };
 
 static bool read_line(const char *path, char *buf, size_t cap)
@@ -148,7 +149,8 @@ int main(int argc, char **argv)
     int cpu = atoi(conf[K_POLL_CPU].value);
     if (rx.busy && !busy_checks(cpu)) return 1;
     rx.sim_ppm = strtod(conf[K_SIM_PPM].value, NULL);
-    rx.alsa_device = conf[K_ALSA].value;
+    rx.alsa_device = rx.alsa_config = conf[K_ALSA].value;
+    rx.dac_label = conf[K_LABEL].value;
     rx.ifname = conf[K_IFACE].value;
     rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;
     rx.remote_control = strcmp(conf[K_REMOTE].value, "off") != 0;

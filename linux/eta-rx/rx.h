@@ -196,6 +196,8 @@ extern struct rx {
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */
     double sim_ppm;
     const char *alsa_device;   /* config alsa_device */
+    const char *alsa_config;   /* config alsa_device as written (alsa_device may follow a picker choice) */
+    const char *dac_label;     /* config dac_label: the name shown while alsa_config is in use */
     const char *ifname;
     char dac_name[64];         /* set by sink caps() */
     uint64_t q_dropped;

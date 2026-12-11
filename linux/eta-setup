@@ -1,0 +1,581 @@
+#!/bin/sh
+# eta-setup: set this Linux machine up as an ETA receiver or sender, or check how it is set up.
+#
+#   sudo eta-setup               asks receiver or sender, then does the rest
+#   sudo eta-setup receiver      plays to a DAC on this machine
+#   sudo eta-setup sender        sends what apps here play to a receiver
+#   eta-setup check              what is set up, what is running, what is wrong (changes nothing)
+#
+# It finds the network port (wired with a link first, then Wi-Fi), the DAC (USB, then a DAC
+# or S/PDIF HAT, then HDMI; never the Pi's headphone jack or ETA's own loopback card), a
+# Raspberry Pi HAT whose overlay is missing, and machines that can't take part (Chromebook
+# Linux, WSL, containers without the host's network). It shows each choice and lets you
+# change it, writes the config, starts the service and checks that it came up.
+#
+# Options: --yes         take the detected choices, ask nothing
+#          --reconfigure redo an existing config (the old one is kept as .bak)
+#          --no-start    write the config, don't start anything
+#          --config-only receiver: write /etc/eta-rx.conf if there is none, nothing else (packages)
+#
+# Tests point it at a fake machine: ETA_ROOT (files), ETA_SYSFS, ETA_PROCFS, ETA_DT. With
+# ETA_ROOT set it runs no systemctl, modprobe or usermod. SPDX-License-Identifier: MIT
+set -u
+
+ROOT=${ETA_ROOT:-}
+SYS=${ETA_SYSFS:-/sys}
+PROC=${ETA_PROCFS:-/proc}
+DT=${ETA_DT:-/proc/device-tree}
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+ROLE="" YES=0 RECONF=0 START=1 CONFIG_ONLY=0
+for a in "$@"; do
+    case $a in
+        receiver|sender|check) ROLE=$a ;;
+        --yes|-y) YES=1 ;;
+        --reconfigure) RECONF=1 ;;
+        --no-start) START=0 ;;
+        --config-only) CONFIG_ONLY=1 YES=1 START=0 ROLE=receiver ;;
+        -h|--help) sed -n '2,22s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "eta-setup: unknown argument $a (see eta-setup --help)" >&2; exit 2 ;;
+    esac
+done
+INTERACTIVE=0
+[ "$YES" = 0 ] && [ -t 0 ] && INTERACTIVE=1
+[ -n "$ROOT" ] && START=0
+
+ok()   { echo "  ok    $*"; }
+note() { echo "  note  $*"; }
+warn() { echo "  WARN  $*"; PROBLEMS=$((PROBLEMS + 1)); }
+die()  { echo; echo "eta-setup: $*" >&2; exit 1; }
+PROBLEMS=0
+
+# ask <question> <default>: the answer in REPLY (the default without a terminal or with --yes).
+ask() {
+    REPLY=$2
+    [ "$INTERACTIVE" = 1 ] || return 0
+    if [ -n "$2" ]; then printf '%s [%s]: ' "$1" "$2"; else printf '%s: ' "$1"; fi
+    read -r REPLY || REPLY=""
+    [ -n "$REPLY" ] || REPLY=$2
+}
+yes_no() {   # yes_no <question> <y|n>: true for yes
+    ask "$1 (y/n)" "$2"
+    case $REPLY in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+lower() { tr '[:upper:]' '[:lower:]'; }
+
+# ---------------------------------------------------------------- the machine
+
+# What this Linux runs in: bare, crostini, wsl, container:<kind> or vm:<kind>.
+environment() {
+    if [ -d "$ROOT/opt/google/cros-containers" ] || [ -e "$ROOT/dev/.cros_milestone" ]; then echo crostini; return; fi
+    if grep -qi microsoft "$PROC/sys/kernel/osrelease" 2>/dev/null; then echo wsl; return; fi
+    if [ -e "$ROOT/.dockerenv" ]; then echo container:docker; return; fi
+    if [ -e "$ROOT/run/.containerenv" ]; then echo container:podman; return; fi
+    if [ -z "$ROOT" ] && command -v systemd-detect-virt >/dev/null 2>&1; then
+        c=$(systemd-detect-virt -c 2>/dev/null) && [ "$c" != none ] && { echo "container:$c"; return; }
+        v=$(systemd-detect-virt -v 2>/dev/null) && [ "$v" != none ] && { echo "vm:$v"; return; }
+    fi
+    echo bare
+}
+
+# Gate on the environment. Neither role works where the network is a private one behind NAT:
+# ETA's packets (raw Ethernet, or link-local IPv6 UDP) never leave the local link.
+check_environment() {
+    ENV=$(environment)
+    case $ENV in
+        crostini) die "this is Linux on a Chromebook (Crostini). It can't be an ETA $1:
+  - its Linux runs in a virtual machine on a private network behind ChromeOS, and ETA's
+    packets only travel on the local network the receiver is on;
+  - it can't load kernel modules, and the sender needs the loopback sound driver (snd-aloop).
+A Raspberry Pi, a Linux PC, a Mac or a Windows PC can send instead." ;;
+        wsl) die "this is WSL (Linux inside Windows). Its network is a private one behind Windows,
+so ETA's packets can't reach the receiver. Use the Windows sender instead (see docs/INSTALL.md)." ;;
+        container:*) warn "running in a container (${ENV#container:}): it needs the host's network (--network host),"
+                     note "the host's /dev/snd, and for a sender the host's snd-aloop module. Easier on the host itself." ;;
+        vm:*) note "running in a virtual machine (${ENV#vm:}): its network adapter must be bridged to the real"
+              note "network, not NAT (the VM's default), or the receiver and sender won't see each other." ;;
+        *) ok "running on $(uname -m) Linux $(uname -r)" ;;
+    esac
+}
+
+# One line per real network port: "<name> <wired|wifi> <link 0|1> <state>".
+list_ports() {
+    for d in "$SYS"/class/net/*; do
+        [ -e "$d" ] || continue
+        n=${d##*/}
+        [ "$n" = lo ] && continue
+        [ -e "$d/device" ] || continue   # bridges, veth, docker, tun: no hardware behind them
+        kind=wired
+        { [ -d "$d/wireless" ] || [ -e "$d/phy80211" ]; } && kind=wifi
+        link=$(cat "$d/carrier" 2>/dev/null) || link=0
+        state=$(cat "$d/operstate" 2>/dev/null) || state=unknown
+        echo "$n $kind ${link:-0} $state"
+    done
+}
+
+# The best port: wired with a link, then Wi-Fi that is up, then any wired, then any Wi-Fi.
+best_port() {
+    ports=$(list_ports)
+    for rule in "wired 1" "wifi up" "wired" "wifi"; do
+        # shellcheck disable=SC2086
+        set -- $rule
+        p=$(echo "$ports" | awk -v k="$1" -v x="${2:-}" '$2 == k && (x == "" || $3 == x || $4 == x) { print $1; exit }')
+        [ -n "$p" ] && { echo "$p"; return; }
+    done
+}
+
+port_kind() { list_ports | awk -v p="$1" '$1 == p { print $2 }'; }
+
+# Addresses that mean a private network behind NAT (Crostini, QEMU/VirtualBox user networking).
+nat_hint() {
+    command -v ip >/dev/null 2>&1 && [ -z "$ROOT" ] || return 0
+    a=$(ip -4 -o addr show dev "$1" 2>/dev/null | awk '{ print $4 }' | head -n 1)
+    case $a in
+        100.115.92.*) warn "$1 has $a: that's ChromeOS's private network for Linux (see above)" ;;
+        10.0.2.*) warn "$1 has $a: that looks like a virtual machine's NAT network; bridge the adapter instead" ;;
+    esac
+}
+
+choose_port() {
+    echo
+    echo "Network port toward the $1:"
+    ports=$(list_ports)
+    if [ -z "$ports" ]; then
+        [ "$CONFIG_ONLY" = 1 ] && { IFACE="" KIND=wired; note "no network port found: set interface later (sudo eta-setup)"; return; }
+        die "no network port found (only virtual ones). Plug in Ethernet or turn on Wi-Fi, then run this again."
+    fi
+    echo "$ports" | while read -r n k l s; do
+        if [ "$l" = 1 ]; then st="link"; else st="no link ($s)"; fi
+        printf '        %-10s %s, %s\n' "$n" "$( [ "$k" = wifi ] && echo Wi-Fi || echo Ethernet )" "$st"
+    done
+    IFACE=$(best_port)
+    ask "  Use which port?" "$IFACE"
+    IFACE=$REPLY
+    echo "$ports" | awk '{ print $1 }' | grep -qx "$IFACE" || die "no port named $IFACE"
+    KIND=$(port_kind "$IFACE")
+    ok "port $IFACE ($( [ "$KIND" = wifi ] && echo "Wi-Fi, experimental" || echo Ethernet ))"
+    nat_hint "$IFACE"
+    if [ "$KIND" = wired ] && [ "$(list_ports | awk -v p="$IFACE" '$1 == p { print $3 }')" != 1 ]; then
+        note "$IFACE has no link yet: connect the cable before you play"
+    fi
+}
+
+# One line per playback sound card: "<score> <card#> <dev#> <id> <class> <name...>".
+list_dacs() {
+    for c in "$PROC"/asound/card[0-9]*; do
+        [ -d "$c" ] || continue
+        n=${c##*card}
+        dev=""
+        for p in "$c"/pcm*p; do [ -d "$p" ] && { dev=${p##*/pcm}; dev=${dev%p}; break; }; done
+        [ -n "$dev" ] || continue                       # capture only
+        id=$(cat "$c/id" 2>/dev/null) || continue
+        line=$(sed -n "s/^ *$n \[[^]]*\]: *//p" "$PROC/asound/cards" 2>/dev/null | head -n 1)   # "driver - name"
+        name=${line#* - }
+        [ -n "$name" ] || name=$id
+        all=$(printf '%s %s' "$id" "$line" | lower)
+        if [ -e "$c/usbid" ]; then class=usb score=50
+        else
+            case $all in
+                *loopback*|eta\ *) continue ;;                 # ETA's own sender device
+                *digi*|*spdif*|*s/pdif*|*wm8804*|*toslink*|*coax*) class=spdif score=40 ;;
+                *headphones*|*bcm2835*) class=onboard score=5 ;;
+                *hdmi*) class=hdmi score=10 ;;
+                *hifiberry*|*snd_rpi*|*rpi*|*iqaudio*|*allo*|*justboom*|*innomaker*|*dac*|*i2s*) class=hat score=40 ;;
+                *) class=other score=30 ;;
+            esac
+        fi
+        echo "$score $n $dev $id $class $name"
+    done
+}
+
+best_dac() { list_dacs | sort -k1,1nr -k2,2n | head -n 1; }
+
+# A Pi HAT with an ID chip that has no sound card: its overlay is missing or wrong.
+hat_check() {
+    [ -r "$DT/hat/product" ] || return 0
+    product=$(tr -d '\000' < "$DT/hat/product")
+    vendor=$(tr -d '\000' < "$DT/hat/vendor" 2>/dev/null)
+    list_dacs | awk '$5 == "hat" || $5 == "spdif"' | grep -q . && { ok "HAT: $vendor $product"; return 0; }
+    overlay=""
+    case $(echo "$product" | lower) in
+        *digi*pro*) overlay=hifiberry-digi-pro ;;
+        *digi*) overlay=hifiberry-digi ;;
+    esac
+    cfg=$ROOT/boot/firmware/config.txt
+    [ -e "$cfg" ] || cfg=$ROOT/boot/config.txt
+    warn "HAT $vendor $product is fitted, but Linux shows no sound card for it."
+    if [ -n "$overlay" ] && [ -e "$cfg" ]; then
+        if [ "$INTERACTIVE" = 1 ] && yes_no "  Add dtoverlay=$overlay to $cfg (a reboot is needed)?" y; then
+            cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"
+            ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."
+            exit 0
+        fi
+        note "add the line dtoverlay=$overlay to $cfg, reboot, and run eta-setup again"
+    else
+        note "add the dtoverlay= line its maker gives to ${cfg#"$ROOT"}, reboot, and run eta-setup again"
+    fi
+}
+
+choose_dac() {
+    echo
+    echo "DAC (sound output):"
+    dacs=$(list_dacs | sort -k1,1nr -k2,2n)
+    if [ -z "$dacs" ]; then
+        warn "no sound output found. Plug in the USB DAC (or fit the HAT), then run eta-setup again."
+        DAC=hw:0 DAC_CLASS=none
+        return
+    fi
+    echo "$dacs" | sort -k2,2n | while read -r _ n _ id class name; do
+        case $class in
+            usb) what="USB" ;; spdif) what="S/PDIF output" ;; hat) what="DAC HAT" ;;
+            hdmi) what="HDMI" ;; onboard) what="built-in headphone jack" ;; *) what="sound card" ;;
+        esac
+        printf '        %-3s %s (%s)\n' "$n" "$name" "$what"
+    done
+    best=$(echo "$dacs" | head -n 1)
+    # shellcheck disable=SC2086
+    set -- $best
+    ask "  Use which card number?" "$2"
+    pick=$(echo "$dacs" | awk -v n="$REPLY" '$2 == n')
+    [ -n "$pick" ] || die "no playback card number $REPLY"
+    # shellcheck disable=SC2086
+    set -- $pick
+    DAC="hw:CARD=$4,DEV=$3" DAC_CLASS=$5
+    shift 5
+    DAC_NAME="$*"
+    ok "DAC $DAC_NAME ($DAC)"
+    case $DAC_CLASS in
+        onboard|hdmi) note "that's the Pi's own output. For a DAC HAT, its card should show above: see the HAT note." ;;
+    esac
+    hat_check
+    LABEL=""
+    if [ "$DAC_CLASS" = spdif ]; then
+        note "this card sends S/PDIF to an external DAC. Linux can't see that DAC (S/PDIF only goes one"
+        note "way), so ETA would show \"$DAC_NAME\". Give the external DAC's name to show instead."
+        ask "  External DAC's name (Enter: none)" ""
+        LABEL=$REPLY
+        if [ -n "$LABEL" ]; then ok "senders will show \"$LABEL\""; else note "later: dac_label = <name> in /etc/eta-rx.conf"; fi
+    fi
+}
+
+# ---------------------------------------------------------------- config files
+
+# set_key <file> <key> <value> <format>: replace the key's line (a live one first, else a
+# commented example), or append it. format: '%s = %s' (eta-rx.conf) or '%s=%s' (defaults).
+set_key() {
+    # shellcheck disable=SC2059
+    line=$(printf "$4" "$2" "$3")
+    awk -v k="$2" -v line="$line" '
+        NR == FNR { if ($0 ~ "^[[:space:]]*" k "[[:space:]]*=") live = FNR; else if (!ex && $0 ~ "^#[[:space:]]*" k "[[:space:]]*=") ex = FNR; next }
+        { at = live ? live : ex; if (FNR == at) { print line; done = 1 } else print }
+        END { if (!done) print line }' "$1" "$1" > "$1.tmp" && cat "$1.tmp" > "$1" && rm -f "$1.tmp"
+}
+
+conf_get() {   # conf_get <file> <key>
+    sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*\$/\1/p" "$1" 2>/dev/null | tail -n 1
+}
+
+template() {   # the first that exists of the installed and the source-tree copy
+    for t in "$ROOT/usr/share/eta/$1" "$HERE/$2"; do [ -e "$t" ] && { echo "$t"; return; }; done
+}
+
+# ---------------------------------------------------------------- services
+
+init_system() {
+    if [ -d /run/systemd/system ]; then echo systemd
+    elif command -v rc-service >/dev/null 2>&1; then echo openrc
+    else echo none; fi
+}
+
+service_start() {   # service_start <name>
+    case $(init_system) in
+        systemd) systemctl daemon-reload; systemctl enable "$1" >/dev/null 2>&1; systemctl restart "$1" ;;
+        openrc) rc-update add "$1" default >/dev/null 2>&1; rc-service "$1" restart >/dev/null ;;
+        *) die "no systemd or OpenRC here: start it yourself ($1 --foreground for the receiver)" ;;
+    esac
+}
+
+service_active() {
+    case $(init_system) in
+        systemd) systemctl is-active --quiet "$1" ;;
+        openrc) rc-service "$1" status >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+service_enabled() {
+    case $(init_system) in
+        systemd) systemctl is-enabled --quiet "$1" 2>/dev/null ;;
+        openrc) rc-update show default 2>/dev/null | grep -qw "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+service_log() {
+    if [ "$(init_system)" = systemd ]; then journalctl -u "$1" -n 12 --no-pager -o cat 2>/dev/null
+    else tail -n 12 "/var/log/$1.log" 2>/dev/null; fi
+}
+
+# Explain the usual reasons a service log shows.
+explain_log() {
+    case $1 in
+        *"Operation not permitted"*) note "no permission for raw network access: in a container, run it with --network host and CAP_NET_RAW" ;;
+    esac
+    case $1 in *"No such device"*|*"can't find interface"*) note "the port in the config doesn't exist: run sudo eta-setup --reconfigure" ;; esac
+    case $1 in *"busy"*PREEMPT*|*isolcpus*) note "busy mode needs a PREEMPT_RT kernel; set mode = sleep in /etc/eta-rx.conf" ;; esac
+    case $1 in *snd-aloop*|*Loopback*|*"card ETA"*) note "the loopback sound driver (snd-aloop) is missing; see the sender check above" ;; esac
+}
+
+add_user_to_eta() {
+    U=${SUDO_USER:-}
+    [ -z "$ROOT" ] && [ -n "$U" ] && [ "$U" != root ] && getent group eta >/dev/null || return 0
+    id -nG "$U" | grep -qw eta && return 0
+    usermod -aG eta "$U" && ok "added $U to group eta: log out and in again to use eta-tui without sudo"
+}
+
+# ---------------------------------------------------------------- receiver
+
+receiver_status() {   # the status reply, waiting up to 10 s for the socket
+    i=0
+    while [ $i -lt 10 ]; do
+        out=$(eta-rx --status 2>/dev/null) && [ -n "$out" ] && { echo "$out"; return 0; }
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+receiver_verify() {
+    echo
+    echo "Starting the receiver:"
+    service_start eta-rx || true
+    if out=$(receiver_status); then
+        ok "eta-rx is running (status socket /run/eta-rx/eta-rx.sock)"
+        dac=$(echo "$out" | sed -n 's/.*"dac":{"name":"\([^"]*\)".*/\1/p')
+        if [ -n "$dac" ]; then ok "DAC open: $dac"
+        else
+            warn "eta-rx can't open the DAC ($DAC). Is something else using it (PipeWire, PulseAudio, another player)?"
+            note "eta-rx retries every second. Check with: fuser -v /dev/snd/*"
+        fi
+    else
+        warn "eta-rx did not come up. Its last messages:"
+        log=$(service_log eta-rx)
+        echo "$log" | sed 's/^/          /'
+        explain_log "$log"
+    fi
+}
+
+setup_receiver() {
+    CONF=$ROOT/etc/eta-rx.conf
+    if [ "$CONFIG_ONLY" = 1 ] && [ -e "$CONF" ]; then exit 0; fi
+    [ "$CONFIG_ONLY" = 1 ] || { echo "Setting up an ETA receiver"; echo; echo "This machine:"; }
+    if [ "$CONFIG_ONLY" = 1 ]; then ENV=$(environment); else check_environment receiver; fi
+
+    if [ -e "$CONF" ] && [ "$RECONF" = 0 ]; then
+        echo
+        echo "$CONF already exists: interface $(conf_get "$CONF" interface), DAC $(conf_get "$CONF" alsa_device)."
+        if ! yes_no "Detect again and update it (the old one is kept as .bak)?" n; then
+            [ "$START" = 1 ] && receiver_verify
+            finish_receiver
+            return
+        fi
+    fi
+
+    choose_port "sender"
+    choose_dac
+    BUFFER=50
+    if [ "$KIND" = wifi ]; then
+        BUFFER=200
+        note "Wi-Fi: buffer 200 ms to ride out stalls; expect occasional dropouts. A sender that was"
+        note "paired over a cable pairs again over Wi-Fi (docs/INSTALL.md, Wi-Fi)."
+    fi
+
+    mkdir -p "$(dirname "$CONF")"
+    if [ -e "$CONF" ]; then cp "$CONF" "$CONF.bak"
+    else
+        t=$(template eta-rx.conf eta-rx/eta-rx.conf)
+        [ -n "$t" ] || die "can't find the eta-rx.conf template (is ETA installed?)"
+        cp "$t" "$CONF"
+    fi
+    set_key "$CONF" interface "$IFACE" '%s = %s'
+    set_key "$CONF" alsa_device "$DAC" '%s = %s'
+    set_key "$CONF" mode sleep '%s = %s'
+    set_key "$CONF" buffer_ms "$BUFFER" '%s = %s'
+    [ -n "${LABEL:-}" ] && set_key "$CONF" dac_label "$LABEL" '%s = %s'
+    echo
+    if [ "$CONFIG_ONLY" = 1 ]; then
+        echo "eta-receiver: wrote /etc/eta-rx.conf (interface $IFACE, DAC $DAC, mode sleep); sudo eta-setup to change it"
+        exit 0
+    fi
+    ok "wrote ${CONF#"$ROOT"} (interface $IFACE, DAC $DAC, mode sleep, buffer $BUFFER ms)"
+    # A DAC or buffer picked earlier in eta-tui is saved and wins over the config: clear it.
+    STATE=$ROOT$(conf_get "$CONF" state_dir)
+    [ "$STATE" != "$ROOT" ] || STATE=$ROOT/var/lib/eta-rx
+    for f in output buffer_ms; do
+        [ -e "$STATE/$f" ] && rm -f "$STATE/$f" && note "cleared the $f chosen earlier in eta-tui, so the config applies"
+    done
+    add_user_to_eta
+    [ "$START" = 1 ] && receiver_verify
+    finish_receiver
+}
+
+finish_receiver() {
+    echo
+    if [ "$PROBLEMS" = 0 ]; then echo "Done. On the sender, pick \"ETA: <DAC>\" and play. Watch this end with: eta-tui"
+    else echo "Finished with $PROBLEMS warning(s) above. Check again any time with: eta-setup check"; fi
+    note "mode = sleep runs on any kernel; busy (real-time) mode: see docs/INSTALL.md"
+}
+
+# ---------------------------------------------------------------- sender
+
+aloop_check() {
+    grep -qs '\[ETA *\]' "$PROC/asound/cards" && { ok "the ETA sound device (snd-aloop) is loaded"; return 0; }
+    [ -n "$ROOT" ] && { note "snd-aloop: not checked in a test run"; return 0; }
+    if modprobe -n snd-aloop 2>/dev/null; then ok "the loopback sound driver (snd-aloop) is available"; return 0; fi
+    die "this kernel has no loopback sound driver (snd-aloop), which the sender needs.
+  Debian/Ubuntu PCs: sudo apt install linux-modules-extra-\$(uname -r)
+  Raspberry Pi OS, Arch, Fedora: it's normally included; a custom kernel needs CONFIG_SND_ALOOP=m."
+}
+
+setup_sender() {
+    echo "Setting up an ETA sender"
+    echo
+    echo "This machine:"
+    check_environment sender
+    aloop_check
+    { [ -n "$ROOT" ] || command -v eta-send >/dev/null 2>&1; } || die "eta-send isn't installed: install the eta-receiver package (or make -C linux install) first"
+
+    if [ -z "$ROOT" ] && service_enabled eta-rx; then
+        note "the receiver (eta-rx) is also enabled here. That's only needed if this machine also has a DAC."
+        if yes_no "  Turn the receiver off on this machine?" y; then
+            systemctl disable --now eta-rx >/dev/null 2>&1 || rc-update del eta-rx default >/dev/null 2>&1
+            ok "eta-rx turned off"
+        fi
+    fi
+
+    choose_port "receiver"
+    DEF=$ROOT/etc/default/eta-send
+    mkdir -p "$(dirname "$DEF")"
+    if [ ! -e "$DEF" ]; then
+        t=$(template eta-send.default eta-send/eta-send.default)
+        [ -n "$t" ] || die "can't find the eta-send.default template (is ETA installed?)"
+        cp "$t" "$DEF"
+    else cp "$DEF" "$DEF.bak"; fi
+    set_key "$DEF" ETA_IFACE "$IFACE" '%s=%s'
+    ok "wrote ${DEF#"$ROOT"} (ETA_IFACE=$IFACE)"
+
+    if [ "$START" = 1 ]; then
+        echo
+        echo "Starting the sender:"
+        service_start eta-send || true
+        sleep 2
+        if service_active eta-send; then
+            ok "eta-send is running"
+            grep -qs '\[ETA *\]' "$PROC/asound/cards" && ok "apps can play to: eta (ALSA), ETA (PipeWire / sound settings)"
+            log=$(service_log eta-send)
+            case $log in
+                *paired*|*CAPS*|*READY*|*receiver*) ok "it hears a receiver" ;;
+                *) note "no receiver heard yet: is it running, on the same network, with eta-setup check there?" ;;
+            esac
+        else
+            warn "eta-send did not stay up. Its last messages:"
+            log=$(service_log eta-send)
+            echo "$log" | sed 's/^/          /'
+            explain_log "$log"
+        fi
+    fi
+    echo
+    if [ "$PROBLEMS" = 0 ]; then echo "Done. Play to the ETA output; pair on the receiver if it asks (eta-tui there, p)."
+    else echo "Finished with $PROBLEMS warning(s) above. Check again any time with: eta-setup check"; fi
+}
+
+# ---------------------------------------------------------------- check
+
+check() {
+    echo "ETA check (changes nothing)"
+    echo
+    echo "This machine:"
+    ENV=$(environment)
+    case $ENV in
+        crostini|wsl) warn "$ENV: can't send or receive (private network behind NAT; run sudo eta-setup for details)" ;;
+        container:*|vm:*) note "$ENV: needs the host's network (bridged, not NAT)" ;;
+        *) ok "$(uname -m) Linux $(uname -r)" ;;
+    esac
+    hat_check
+    echo
+    echo "Network ports:"
+    list_ports | while read -r n k l s; do printf '        %-10s %s, link %s, %s\n' "$n" "$k" "$( [ "$l" = 1 ] && echo yes || echo no )" "$s"; done
+    echo
+    echo "Sound cards that can play:"
+    list_dacs | sort -k2,2n | while read -r _ n dev id class name; do printf '        %-3s %s   hw:CARD=%s,DEV=%s (%s)\n' "$n" "$name" "$id" "$dev" "$class"; done
+
+    roles=0
+    CONF=$ROOT/etc/eta-rx.conf
+    if [ -e "$CONF" ] || { [ -z "$ROOT" ] && service_enabled eta-rx; }; then
+        roles=1
+        echo
+        echo "Receiver (eta-rx):"
+        i=$(conf_get "$CONF" interface) d=$(conf_get "$CONF" alsa_device)
+        if [ -z "$i" ]; then warn "no interface in /etc/eta-rx.conf"
+        elif [ ! -e "$SYS/class/net/$i" ]; then warn "interface $i (in /etc/eta-rx.conf) doesn't exist on this machine"
+        else ok "interface $i"; fi
+        card=$(echo "$d" | sed -n 's/^hw:\(CARD=\)\{0,1\}\([^,]*\).*/\2/p')
+        if [ -z "$d" ]; then warn "no alsa_device in /etc/eta-rx.conf"
+        elif [ -n "$card" ] && ! grep -qs "^ *$card \[\|\[$card *\]" "$PROC/asound/cards"; then warn "DAC $d isn't present"
+        else ok "DAC $d$( [ -n "$(conf_get "$CONF" dac_label)" ] && echo " shown as \"$(conf_get "$CONF" dac_label)\"")"; fi
+        st=$ROOT$(conf_get "$CONF" state_dir)
+        [ "$st" != "$ROOT" ] || st=$ROOT/var/lib/eta-rx
+        if [ -s "$st/output" ] && [ "$(cat "$st/output")" != "$d" ]; then
+            note "eta-tui's DAC choice, $(cat "$st/output"), is in use instead (sudo eta-setup --reconfigure resets it)"
+        fi
+        if [ -z "$ROOT" ]; then
+            if service_active eta-rx; then
+                ok "eta-rx is running"
+                if out=$(eta-rx --status 2>&1); then
+                    dac=$(echo "$out" | sed -n 's/.*"dac":{"name":"\([^"]*\)".*/\1/p')
+                    if [ -n "$dac" ]; then ok "DAC open: $dac"; else warn "the DAC isn't open (in use by something else?)"; fi
+                else note "can't read its status: run with sudo, or join group eta (sudo usermod -aG eta \$USER)"; fi
+            else
+                warn "eta-rx isn't running, so /run/eta-rx/eta-rx.sock doesn't exist (it's made at start). Last messages:"
+                log=$(service_log eta-rx)
+                echo "$log" | sed 's/^/          /'
+                explain_log "$log"
+            fi
+        fi
+    fi
+    DEF=$ROOT/etc/default/eta-send
+    if [ -e "$DEF" ] || { [ -z "$ROOT" ] && service_enabled eta-send; }; then
+        roles=1
+        echo
+        echo "Sender (eta-send):"
+        i=$(sed -n 's/^ETA_IFACE=//p' "$DEF" 2>/dev/null | tail -n 1)
+        if [ -z "$i" ]; then warn "no ETA_IFACE in /etc/default/eta-send (eth0 is assumed)"
+        elif [ ! -e "$SYS/class/net/$i" ]; then warn "ETA_IFACE=$i doesn't exist on this machine"
+        else ok "interface $i"; fi
+        if grep -qs '\[ETA *\]' "$PROC/asound/cards"; then ok "the ETA sound device is loaded"; else warn "the ETA sound device (snd-aloop) isn't loaded"; fi
+        if [ -z "$ROOT" ]; then if service_active eta-send; then ok "eta-send is running"; else warn "eta-send isn't running"; fi; fi
+    fi
+    [ "$roles" = 1 ] || { echo; note "neither the receiver nor the sender is set up: sudo eta-setup"; }
+    echo
+    [ "$PROBLEMS" = 0 ] && echo "No problems found." || echo "$PROBLEMS problem(s) found."
+    [ "$PROBLEMS" = 0 ]
+}
+
+# ---------------------------------------------------------------- main
+
+if [ "$ROLE" = check ]; then check; exit $?; fi
+[ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo eta-setup ${ROLE:-}"; exit 1; }
+if [ -z "$ROLE" ]; then
+    [ "$INTERACTIVE" = 1 ] || die "say which: eta-setup receiver, or eta-setup sender"
+    echo "Which is this machine?"
+    echo "  1  receiver: it has the DAC, and plays what a sender sends"
+    echo "  2  sender:   apps on it play, and it sends the sound to a receiver"
+    ask "Choose" 1
+    case $REPLY in 1|r*) ROLE=receiver ;; 2|s*) ROLE=sender ;; *) die "choose 1 or 2" ;; esac
+    echo
+fi
+case $ROLE in
+    receiver) setup_receiver ;;
+    sender) setup_sender ;;
+esac
+[ "$PROBLEMS" = 0 ]
