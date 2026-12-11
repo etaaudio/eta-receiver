@@ -392,6 +392,20 @@ fn sget(v: &Value, k: &str) -> String {
 }
 
 /// A field as display text: "—" when missing or null.
+/// The sender's format line. A DSD file from eta play shows its own rate ("DSD256 @ 11289600 Hz, DoP"), not the
+/// 24-bit PCM rate DoP travels at; anything else shows the device format and rate. Then the wire format.
+fn format_line(v: &Value, wire: &str) -> String {
+    let to_wire = if wire != "—" { format!(" → {wire}") } else { String::new() };
+    let pl = get(v, &["player"]).filter(|p| !p.is_null());
+    let dsd = pl.and_then(|p| num(p, &["dsd_rate"])).unwrap_or(0.0) as u64;
+    if dsd > 0 {
+        let name = if dsd % 2822400 == 0 { format!("DSD{}", dsd / 44100) } else { format!("DSD {:.3} MHz", dsd as f64 / 1e6) };
+        let dop = pl.and_then(|p| get(p, &["dop"])).and_then(Value::as_bool) == Some(true);
+        return format!("{name} @ {dsd} Hz, {}{to_wire}", if dop { "DoP" } else { "native" });
+    }
+    format!("{} @ {} Hz{to_wire}", txt(v, &["device_format"]), txt(v, &["rate"]))
+}
+
 fn txt(v: &Value, path: &[&str]) -> String {
     match get(v, path) {
         None => "—".into(),
@@ -646,7 +660,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
         kv("source", source),
         Line::from(vec![
             Span::styled(format!("{:<12}", "format"), Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{} @ {} Hz{}", txt(v, &["device_format"]), txt(v, &["rate"]), if wire != "—" { format!(" → {wire}") } else { String::new() })),
+            Span::raw(format_line(v, &wire)),
             Span::styled(if bp { "  bit-perfect" } else { "" }, Style::default().fg(Color::Green)),
         ]),
     ];
