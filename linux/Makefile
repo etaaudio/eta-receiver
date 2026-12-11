@@ -24,7 +24,7 @@ eta-hwstamp: eta-hwstamp.c
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $< -o $@
 
 ../tools/eta-mkfile: ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c $(wildcard $(COMMON)/*.h)
-	$(CC) $(CFLAGS) $(ETA_FLAGS) ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c -o $@
+	$(CC) $(CFLAGS) $(ETA_FLAGS) ../tools/eta-mkfile.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_proto.c -o $@ -lm
 
 eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
