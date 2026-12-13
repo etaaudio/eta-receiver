@@ -463,6 +463,7 @@ setup_sender() {
     else cp "$DEF" "$DEF.bak"; fi
     set_key "$DEF" ETA_IFACE "$IFACE" '%s=%s'
     ok "wrote ${DEF#"$ROOT"} (ETA_IFACE=$IFACE)"
+    add_user_to_eta   # eta-tui, and playing files with it, use the sender's socket (group eta)
 
     if [ "$START" = 1 ]; then
         echo
@@ -485,7 +486,7 @@ setup_sender() {
         fi
     fi
     echo
-    if [ "$PROBLEMS" = 0 ]; then echo "Done. Play to the ETA output; pair on the receiver if it asks (eta-tui there, p)."
+    if [ "$PROBLEMS" = 0 ]; then echo "Done. Play to the ETA output, or files with: eta-tui play <files or folders>. Pair on the receiver if it asks (eta-tui there, p)."
     else echo "Finished with $PROBLEMS warning(s) above. Check again any time with: eta-setup check"; fi
 }
 
