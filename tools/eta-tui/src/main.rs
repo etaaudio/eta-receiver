@@ -1,10 +1,14 @@
-//! eta-tui: live view of eta-rx (receiver), etad (Mac sender) or eta-send.exe (Windows sender), from their status
-//! sockets (docs/status-socket.md). SPDX-License-Identifier: MIT
+//! eta-tui: live view of eta-rx (receiver), etad (Mac sender) or eta-send (Linux and Windows sender), from their
+//! status sockets (docs/status-socket.md), and a file player for the senders (`eta-tui play`, key f).
+//! SPDX-License-Identifier: MIT
 //!
 //! Replies are read as serde_json::Value rather than typed structs, so null and
 //! unknown fields need no special handling: a missing value shows as "—".
 
+mod files;
+
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -23,11 +27,18 @@ use serde_json::Value;
 
 fn default_socket() -> String {
     if cfg!(windows) {
-        // eta-send.exe serves it in the user's own folder (windows/status_win.c)
+        // eta-send.exe serves it in the user's own folder (linux/eta-send/status.c)
         format!("{}\\ETA\\eta-send.sock", std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()))
     } else if cfg!(target_os = "macos") {
         "/var/run/eta/etad.sock".into()
     } else {
+        // Linux: the sender's socket where eta-send runs (the service's, or a user's own), else the receiver's
+        let user = std::env::var("XDG_RUNTIME_DIR").map(|d| format!("{d}/eta-send.sock")).unwrap_or_default();
+        for p in ["/run/eta-send/eta-send.sock".to_string(), user] {
+            if !p.is_empty() && std::path::Path::new(&p).exists() {
+                return p;
+            }
+        }
         "/run/eta-rx/eta-rx.sock".into()
     }
 }
@@ -39,7 +50,7 @@ const WIFI_WARNING: &str = "Wi-Fi is experimental on ETA v1: higher latency, pos
 
 /// Send one command line and read the one-line JSON reply. Every command,
 /// including controls, goes through here.
-fn command(socket: &str, cmd: &str) -> Result<Value, String> {
+pub(crate) fn command(socket: &str, cmd: &str) -> Result<Value, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("{socket}: {e}"))?;
     let t = Some(Duration::from_secs(1));
     s.set_read_timeout(t).ok();
@@ -113,6 +124,9 @@ struct App {
     pairing: Option<Pairing>,
     unpair_confirm: bool,
     msg: Option<(String, bool)>, // text, is_error
+    browser: Option<files::Browser>,
+    last_dir: Option<PathBuf>,    // where the browser was last
+    queue: Vec<String>,           // the track names this eta-tui sent, for the playlist panel
 }
 
 impl App {
@@ -202,6 +216,24 @@ impl App {
         }
     }
 
+    /// Start playing files (eta-tui play, or the browser); the playlist panel shows them.
+    fn play(&mut self, files: Vec<PathBuf>, start: usize) {
+        self.msg = Some(match files::play(&self.socket, &files, start) {
+            Ok(m) => {
+                self.queue = files.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+                (m, false)
+            }
+            Err(e) => (e, true),
+        });
+        self.poll();
+    }
+
+    fn seek(&mut self, by: f64) {
+        let pos = self.status.as_ref().ok().and_then(|v| num(v, &["player", "position_s"])).unwrap_or(0.0);
+        let to = (pos + by).max(0.0);
+        self.run(&format!("play seek {to:.1}"), &format!("{}:{:02}", to as u64 / 60, to as u64 % 60));
+    }
+
     fn pair_with(&mut self, id: &str) {
         self.run(&format!("pair {id}"), &format!("paired with {id}"));
     }
@@ -214,6 +246,34 @@ impl App {
             if yes {
                 let done = if self.sender() { "unpaired: the next receiver to answer HELLO pairs" } else { "unpaired: the next sender to say HELLO pairs" };
                 self.run("unpair", done);
+            }
+            return false;
+        }
+        if let Some(b) = &mut self.browser {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => { self.last_dir = Some(b.dir.clone()); self.browser = None; }
+                KeyCode::Up | KeyCode::Char('k') => b.sel = b.sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => b.sel = (b.sel + 1).min(b.items.len().saturating_sub(1)),
+                KeyCode::PageUp => b.sel = b.sel.saturating_sub(10),
+                KeyCode::PageDown => b.sel = (b.sel + 10).min(b.items.len().saturating_sub(1)),
+                KeyCode::Home => b.sel = 0,
+                KeyCode::End => b.sel = b.items.len().saturating_sub(1),
+                KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => b.up(),
+                KeyCode::Right | KeyCode::Char('l') => { if b.items.get(b.sel).is_some_and(|p| p.is_dir()) { b.enter(); } }
+                KeyCode::Enter => {
+                    if let Some((files, start)) = b.enter() {
+                        self.last_dir = Some(b.dir.clone());
+                        self.browser = None;
+                        self.play(files, start);
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let files = b.all();
+                    self.last_dir = Some(b.dir.clone());
+                    self.browser = None;
+                    self.play(files, 0);
+                }
+                _ => {}
             }
             return false;
         }
@@ -338,6 +398,12 @@ impl App {
             KeyCode::Char('>') | KeyCode::Char('.') if self.sender() && self.playing() => self.run("play next", "next track"),
             KeyCode::Char('<') | KeyCode::Char(',') if self.sender() && self.playing() => self.run("play prev", "previous track"),
             KeyCode::Char('x') if self.sender() && self.playing() => self.run("play stop", "stopped"),
+            KeyCode::Left if self.sender() && self.playing() => self.seek(-10.0),
+            KeyCode::Right if self.sender() && self.playing() => self.seek(10.0),
+            KeyCode::Char('f') if self.sender() => {
+                let dir = self.last_dir.clone().filter(|d| d.is_dir()).unwrap_or_else(files::Browser::start_dir);
+                self.browser = Some(files::Browser::open(dir));
+            }
             KeyCode::Char('c') if self.sender() => {
                 let cur = self.status.as_ref().ok().and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32;
                 self.cycle_pick = Some(CYCLES.iter().position(|c| c.0 >= cur).unwrap_or(1));
@@ -498,6 +564,9 @@ fn draw(f: &mut Frame, app: &App) {
     if let Some(p) = &app.picker {
         draw_picker(f, p);
     }
+    if let Some(b) = &app.browser {
+        draw_browser(f, b);
+    }
     if let Some(o) = &app.outputs {
         draw_outputs(f, o);
     }
@@ -639,7 +708,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     let spark = Rect { height: spark.height.min(8), ..spark };
 
     let mode = txt(v, &["interface_mode"]);
-    header(f, head, if cfg!(windows) { "eta-send" } else { "etad" }, &txt(v, &["state"]), format!("  on {} ({})", txt(v, &["interface"]), if mode == "auto" { "automatic".into() } else { mode }));
+    header(f, head, if cfg!(target_os = "macos") { "etad" } else { "eta-send" }, &txt(v, &["state"]), format!("  on {} ({})", txt(v, &["interface"]), if mode == "auto" { "automatic".into() } else { mode }));
     if let Some(e) = err {
         f.render_widget(
             Paragraph::new(Span::styled(format!(" ⚠ {e}"), Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD))),
@@ -695,11 +764,56 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
     level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms, b to change)"), num(v, &["level_ms"]), target);
 
-    let b: Vec<u64> = app.level.iter().copied().collect();
-    f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
+    let pl = get(v, &["player"]).filter(|p| !p.is_null());
+    let count = pl.and_then(|p| num(p, &["count"])).unwrap_or(0.0) as usize;
+    if let (Some(p), true) = (pl, count > 0 && count == app.queue.len()) {   // the list this eta-tui sent
+        draw_playlist(f, spark, &app.queue, num(p, &["index"]).unwrap_or(0.0) as usize, sget(p, "error"));
+    } else {
+        let b: Vec<u64> = app.level.iter().copied().collect();
+        f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
+    }
 
-    let keys = if get(v, &["player"]).is_some_and(|p| !p.is_null()) { "q quit  space pause  < > tracks  x stop  b buffer  o DAC  c cycle  i path" } else { "q quit  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair" };
+    let keys = if pl.is_some() { "q quit  space pause  < > tracks  ← → seek  x stop  f files  b buffer  o DAC  c cycle" } else { "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair" };
     footer(f, foot, app, keys);
+}
+
+/// The queue, the playing track highlighted and kept in view.
+fn draw_playlist(f: &mut Frame, area: Rect, names: &[String], cur: usize, err: String) {
+    let rows = area.height.saturating_sub(2) as usize;
+    let first = cur.saturating_sub(rows / 3).min(names.len().saturating_sub(rows));
+    let mut lines: Vec<Line> = names.iter().enumerate().skip(first).take(rows).map(|(i, n)| {
+        let style = if i == cur { Style::default().fg(Color::Black).bg(Color::Green) } else if i < cur { Style::default().fg(Color::DarkGray) } else { Style::default() };
+        Line::from(Span::styled(format!("{} {:>3}  {n}", if i == cur { "▶" } else { " " }, i + 1), style))
+    }).collect();
+    if !err.is_empty() && lines.len() == rows && rows > 1 {
+        lines.pop();
+    }
+    if !err.is_empty() {
+        lines.push(Line::from(Span::styled(format!(" {err}"), Style::default().fg(Color::Yellow))));
+    }
+    f.render_widget(Paragraph::new(lines).block(boxed(&format!("Playlist ({} tracks)", names.len()))), area);
+}
+
+/// The file browser: folders and audio files; Enter plays from the file chosen.
+fn draw_browser(f: &mut Frame, b: &files::Browser) {
+    let a = f.area();
+    let (w, h) = (a.width.saturating_sub(8).min(100), a.height.saturating_sub(4));
+    let r = Rect { x: a.x + (a.width - w) / 2, y: a.y + (a.height - h) / 2, width: w, height: h };
+    let rows = h.saturating_sub(4) as usize;
+    let first = b.sel.saturating_sub(rows.saturating_sub(1)).min(b.items.len().saturating_sub(rows.max(1)));
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(b.dir.display().to_string(), Style::default().fg(Color::DarkGray)))];
+    if b.items.is_empty() {
+        lines.push(Line::from("  (no folders or audio files here)"));
+    }
+    for (i, p) in b.items.iter().enumerate().skip(first).take(rows) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (text, color) = if p.is_dir() { (format!("{name}/"), Color::Cyan) } else { (name, Color::Reset) };
+        let style = if i == b.sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default().fg(color) };
+        lines.push(Line::from(Span::styled(format!("{} {text}", if i == b.sel { "▶" } else { " " }), style)));
+    }
+    lines.push(Line::from(Span::styled("Enter play from here / open   a play all   ← up   Esc close", Style::default().fg(Color::DarkGray))));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(boxed("Play files")), r);
 }
 
 /// A centred box over the frame.
@@ -908,7 +1022,7 @@ fn draw_disconnected(f: &mut Frame, socket: &str, why: &str) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: eta-tui [--socket <path>] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  --once-cycle    the same, with the sender's cycle picker open\n  default socket: {}", default_socket()
+        "usage: eta-tui [--socket <path>] [play <files or folders>...] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  --once-cycle    the same, with the sender's cycle picker open\n  play <files or folders>  start playing them on this sender (FLAC, WAV, AIFF, DSF, DFF; folders\n                  play in name order, up to 200 tracks), then watch; f in the view picks files\n  default socket: {}", default_socket()
     );
     std::process::exit(2)
 }
@@ -989,9 +1103,15 @@ fn main() -> std::io::Result<()> {
     let mut socket = default_socket();
     let (mut once, mut once_picker, mut once_pairing, mut once_outputs, mut once_buffer, mut once_cycle) = (false, false, false, false, false, false);
     let (mut svg, mut wait): (Option<String>, f64) = (None, 0.0);
+    let mut to_play: Option<Vec<PathBuf>> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if let Some(list) = &mut to_play {   // after `play`: files and folders
+            list.push(PathBuf::from(a));
+            continue;
+        }
         match a.as_str() {
+            "play" => to_play = Some(Vec::new()),
             "--socket" => socket = args.next().unwrap_or_else(|| usage()),
             "--once" => once = true,
             "--once-picker" => once_picker = true,
@@ -1015,8 +1135,21 @@ fn main() -> std::io::Result<()> {
         pairing: None,
         unpair_confirm: false,
         msg: None,
+        browser: None,
+        last_dir: None,
+        queue: Vec::new(),
     };
     app.poll();
+    if let Some(list) = to_play {
+        if list.is_empty() {
+            usage();
+        }
+        app.play(files::gather(&list), 0);
+        if let Some((m, true)) = &app.msg {   // nothing played: say why, as a command would
+            eprintln!("eta-tui: {m}");
+            std::process::exit(1);
+        }
+    }
     let until = Instant::now() + Duration::from_secs_f64(wait);   // --wait: fill the history graph first
     while Instant::now() < until {
         std::thread::sleep(POLL);
