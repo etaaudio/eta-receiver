@@ -425,7 +425,8 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
 
 /* ---- status socket JSON (docs/status-socket.md) ---- */
 
-/* Names come from the network or config: keep them printable ASCII so the JSON is always valid. */
+/* Names come from the network or config: valid UTF-8 kept (a sender's "Alice’s MacBook Air"), and
+ * control characters and invalid bytes '?', so the JSON is always valid. */
 static int jstr(char *o, size_t cap, const char *s)
 {
     size_t n = 0;
@@ -433,7 +434,9 @@ static int jstr(char *o, size_t cap, const char *s)
     o[n++] = '"';
     for (; *s && n + 3 < cap; s++) {
         unsigned char c = (unsigned char)*s;
+        int k = c >= 0x80 ? eta_utf8_len((const unsigned char *)s) : 1;
         if (c == '"' || c == '\\') { o[n++] = '\\'; o[n++] = (char)c; }
+        else if (c >= 0x80 && k && n + (size_t)k + 2 < cap) { memcpy(o + n, s, (size_t)k); n += (size_t)k; s += k - 1; }
         else o[n++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
     }
     o[n++] = '"';
