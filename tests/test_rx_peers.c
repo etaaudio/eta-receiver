@@ -86,8 +86,32 @@ static void moving(void)
     assert(t.n == RX_MAX_PEERS - 1 && t.p[0].has_id && !memcmp(t.p[0].id, other, ETA_DEVID_LEN));
 }
 
+/* Revision 1.8: a peer's computer (HOST_ID) is saved with it, and finds it. */
+static void hosts(void)
+{
+    rx_peers t = { 0 }, u;
+    rx_addr a = A("udp:[fe80::1%1]"), m = A("02:00:00:00:00:01");
+    uint8_t id1[ETA_DEVID_LEN] = { 1 }, id2[ETA_DEVID_LEN] = { 2 }, host[ETA_DEVID_LEN] = { 9, 8, 7 }, other[ETA_DEVID_LEN] = { 5 };
+    assert(rx_peers_add(&t, &m, id1) == 0);
+    assert(rx_peers_add(&t, &a, id2) == 1);
+    t.p[1].has_host = true;
+    memcpy(t.p[1].host, host, ETA_DEVID_LEN);
+    assert(rx_peers_by_host(&t, host) == 1 && rx_peers_by_host(&t, other) < 0 && rx_peers_by_host(&t, NULL) < 0);
+    char b[RX_PEERS_FILE_MAX];
+    size_t n = rx_peers_format(&t, b, sizeof b);
+    assert(strstr(b, " host 090807"));
+    rx_peers_parse(&u, b, n);
+    assert(u.n == 2 && !u.p[0].has_host && u.p[1].has_host && u.p[1].has_id);
+    assert(!memcmp(u.p[1].host, host, ETA_DEVID_LEN) && !memcmp(u.p[1].id, id2, ETA_DEVID_LEN));
+    assert(rx_peers_by_host(&u, host) == 1);
+    uint8_t h1[ETA_DEVID_LEN], h2[ETA_DEVID_LEN];
+    assert(eta_host_id(h1) == 0 && eta_host_id(h2) == 0 && !memcmp(h1, h2, ETA_DEVID_LEN));   /* the same every time */
+}
+
 int main(void)
 {
+    hosts();
+    printf("ok   HOST_ID saved in the pairing file; peers found by computer\n");
     old_files();
     printf("ok   revision 1.2 and older pairing files load\n");
     round_trip();

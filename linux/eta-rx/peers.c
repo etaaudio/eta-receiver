@@ -129,6 +129,12 @@ unsigned rx_peers_heard(rx_peers *t, int i, const rx_addr *src, const uint8_t *i
     return r;
 }
 
+int rx_peers_by_host(const rx_peers *t, const uint8_t *host)
+{
+    for (int i = 0; host && i < t->n; i++) if (t->p[i].has_host && !memcmp(t->p[i].host, host, ETA_DEVID_LEN)) return i;
+    return -1;
+}
+
 int rx_peers_add(rx_peers *t, const rx_addr *a, const uint8_t *id)
 {
     if (t->n == RX_MAX_PEERS) return -1;
@@ -150,7 +156,8 @@ void rx_peers_del(rx_peers *t, int i)
 
 /* Pairing file: one paired sender per line, "mac aa:bb:cc:dd:ee:ff" or
  * "udp <link-local address>%<interface>" (SPEC 2.5), then " id <32 hex>" if
- * it sent a DEVICE_ID (SPEC 11.1; the address is then its last one). Older
+ * it sent a DEVICE_ID (SPEC 11.1; the address is then its last one), then " host <32 hex>"
+ * if it sent a HOST_ID (revision 1.8). Older
  * receivers wrote lines without the id, or one sender as 6 raw bytes (a MAC)
  * or a single "udp" line; all still load. */
 size_t rx_peers_format(const rx_peers *t, char *b, size_t cap)
@@ -166,6 +173,11 @@ size_t rx_peers_format(const rx_peers *t, char *b, size_t cap)
         if (p->has_id && n < cap) {
             eta_devid_hex(p->id, hex);
             k = snprintf(b + n, cap - n, " id %s", hex);
+            if (k > 0) n += (size_t)k;
+        }
+        if (p->has_host && n < cap) {
+            eta_devid_hex(p->host, hex);
+            k = snprintf(b + n, cap - n, " host %s", hex);
             if (k > 0) n += (size_t)k;
         }
         if (n < cap) {
@@ -200,7 +212,10 @@ void rx_peers_parse(rx_peers *t, const char *data, size_t len)
         rx_peer *p = &t->p[t->n];
         memset(p, 0, sizeof *p);
         if (rx_addr_parse(id, &p->a)) continue;
+        char *hs = rest ? strstr(rest, " host ") : NULL;   /* "id <hex> host <hex>" */
+        if (hs) *hs = 0;
         if (rest && !strncmp(rest, "id ", 3) && !rx_devid_parse(rest + 3, p->id)) p->has_id = true;
+        if (hs && !rx_devid_parse(hs + 6, p->host)) p->has_host = true;
         t->n++;
     }
 }

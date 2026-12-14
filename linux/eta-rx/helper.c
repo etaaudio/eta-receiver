@@ -35,7 +35,7 @@ static struct {
     uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try;
     uint64_t rate_packets, rate_bytes;
     double pps, bps;
-    struct { rx_addr a; bool has_id; uint8_t id[ETA_DEVID_LEN]; char name[64]; uint64_t last; } seen[16];   /* senders heard (HELLO), newest first */
+    struct { rx_addr a; bool has_id, has_host; uint8_t id[ETA_DEVID_LEN], host[ETA_DEVID_LEN]; char name[64]; uint64_t last; } seen[16];   /* senders heard (HELLO), newest first */
     int nseen;
 } h;
 
@@ -45,15 +45,26 @@ static const uint8_t *devid_of(const eta_tlv_index *t)
     return t->v[ETA_TAG_DEVICE_ID] && t->n[ETA_TAG_DEVICE_ID] == ETA_DEVID_LEN ? t->v[ETA_TAG_DEVICE_ID] : NULL;
 }
 
-/* Remember a sender that said HELLO, for `peers` (docs/status-socket.md): by DEVICE_ID if it sent one, else by address. */
-static void saw(const rx_addr *src, const eta_tlv_index *t)
+/* HELLO's HOST_ID (revision 1.8, SPEC 11.3), or NULL. */
+static const uint8_t *hostid_of(const eta_tlv_index *t)
+{
+    return t->v[ETA_TAG_HOST_ID] && t->n[ETA_TAG_HOST_ID] == ETA_DEVID_LEN ? t->v[ETA_TAG_HOST_ID] : NULL;
+}
+
+/* Remember a sender that said HELLO, for `peers` (docs/status-socket.md): by DEVICE_ID if it sent one, else by address.
+ * True when it is new, or wasn't heard in the last 60 s. */
+static bool saw(const rx_addr *src, const eta_tlv_index *t)
 {
     const uint8_t *id = devid_of(t);
     int i = 0;
     while (i < h.nseen && !(id ? h.seen[i].has_id && !memcmp(h.seen[i].id, id, ETA_DEVID_LEN)
                                : !h.seen[i].has_id && rx_addr_same(&h.seen[i].a, src))) i++;
+    bool fresh = i == h.nseen || rx_mono() - h.seen[i].last > 60000 * MS;
     if (i == h.nseen) i = h.nseen < 16 ? h.nseen++ : 15;   /* new: take a free slot or the oldest */
     __typeof__(h.seen[0]) e = h.seen[i];
+    const uint8_t *host = hostid_of(t);
+    e.has_host = host != NULL;
+    if (host) memcpy(e.host, host, ETA_DEVID_LEN);
     e.a = *src;
     e.has_id = id != NULL;
     if (id) memcpy(e.id, id, ETA_DEVID_LEN);
@@ -65,6 +76,7 @@ static void saw(const rx_addr *src, const eta_tlv_index *t)
     e.last = rx_mono();
     memmove(&h.seen[1], &h.seen[0], (size_t)i * sizeof h.seen[0]);   /* move to the front */
     h.seen[0] = e;
+    return fresh;
 }
 
 static uint8_t out[ETA_MAX_PACKET];
@@ -158,6 +170,22 @@ static void send_caps(const rx_addr *dst)
             memcpy(e + 3 + il, o[i].name, nl);
             ADD(ETA_TAG_OUTPUTS, e, (uint8_t)(3 + il + nl));
         }
+    }
+    /* Revision 1.8: senders heard in the last minute that aren't paired, so a paired sender can let one in
+     * (SET PAIR_ID). At most 4, names cut to 40. */
+    uint64_t now = rx_mono();
+    for (int i = 0, k = 0; i < h.nseen && k < 4; i++) {
+        if (!h.seen[i].has_id || now - h.seen[i].last > 60000 * MS ||
+            rx_peers_match_hello(&h.pt, &h.seen[i].a, h.seen[i].id) >= 0) continue;
+        uint8_t e[ETA_DEVID_LEN + 41];
+        size_t nl = strlen(h.seen[i].name);
+        if (nl > 40) nl = 40;
+        while (nl && (h.seen[i].name[nl] & 0xC0) == 0x80) nl--;   /* never cut inside a UTF-8 character */
+        memcpy(e, h.seen[i].id, ETA_DEVID_LEN);
+        e[ETA_DEVID_LEN] = (uint8_t)nl;
+        memcpy(e + ETA_DEVID_LEN + 1, h.seen[i].name, nl);
+        ADD(ETA_TAG_WAITING, e, (uint8_t)(ETA_DEVID_LEN + 1 + nl));
+        k++;
     }
     send_to(dst);
 }
@@ -254,7 +282,7 @@ static void end_stream_idle(void)
 }
 
 /* Add a sender to the paired list. Returns its index, or -1 when the list is full. */
-static int pair(const rx_addr *src, const uint8_t *id, const char *name)
+static int pair(const rx_addr *src, const uint8_t *id, const uint8_t *host, const char *name)
 {
     char who[96];
     int i = rx_peers_match_hello(&h.pt, src, id);
@@ -265,6 +293,11 @@ static int pair(const rx_addr *src, const uint8_t *id, const char *name)
                 r ? " (could not save pairing)" : "");
     }
     if (name && name[0]) snprintf(h.pt.p[i].name, sizeof h.pt.p[i].name, "%s", name);
+    if (host && (!h.pt.p[i].has_host || memcmp(h.pt.p[i].host, host, ETA_DEVID_LEN))) {
+        h.pt.p[i].has_host = true;
+        memcpy(h.pt.p[i].host, host, ETA_DEVID_LEN);
+        if (save_peers()) fprintf(stderr, "eta-rx: could not save pairing\n");
+    }
     bool first = !h.paired;
     h.paired = true;
     if (first) set_active(i);
@@ -274,11 +307,16 @@ static int pair(const rx_addr *src, const uint8_t *id, const char *name)
 /* A valid HELLO from paired sender i (SPEC 11.1): take its address and binding.
  * Matched by DEVICE_ID from somewhere new, it has moved: answer there from now on,
  * and a stream to it on the old path ends as if T_IDLE had expired. */
-static void heard_hello(int i, const rx_addr *src, const uint8_t *id, const char *name)
+static void heard_hello(int i, const rx_addr *src, const uint8_t *id, const uint8_t *host, const char *name)
 {
     rx_addr old = h.pt.p[i].a;
     bool was_active = rx_addr_same(&old, &h.peer);
     unsigned r = rx_peers_heard(&h.pt, i, src, id);
+    if (host && (!h.pt.p[i].has_host || memcmp(h.pt.p[i].host, host, ETA_DEVID_LEN))) {   /* learn its computer */
+        h.pt.p[i].has_host = true;
+        memcpy(h.pt.p[i].host, host, ETA_DEVID_LEN);
+        r |= RX_PEER_SAVE;
+    }
     if (name[0]) snprintf(h.pt.p[i].name, sizeof h.pt.p[i].name, "%s", name);
     if (r & RX_PEER_SAVE && save_peers()) fprintf(stderr, "eta-rx: could not save pairing\n");
     if (r & RX_PEER_MOVED) {
@@ -335,19 +373,44 @@ ok:
 static const char *apply_output(const char *id);
 static const char *apply_buffer(long ms);
 
+/* Revision 1.8 SET PAIR_ID: a paired sender lets in a sender heard lately, by its DEVICE_ID. */
+static const char *apply_pair(const uint8_t *id, const char *by)
+{
+    int i = 0;
+    while (i < h.nseen && !(h.seen[i].has_id && !memcmp(h.seen[i].id, id, ETA_DEVID_LEN))) i++;
+    if (i == h.nseen) return "unknown sender";
+    if (pair(&h.seen[i].a, h.seen[i].id, h.seen[i].has_host ? h.seen[i].host : NULL, h.seen[i].name) < 0)
+        return "already 8 senders paired: unpair one first";
+    fprintf(stderr, "eta-rx: paired %s, allowed by %s\n", h.seen[i].name[0] ? h.seen[i].name : "a sender", by[0] ? by : "a paired sender");
+    return NULL;
+}
+
 static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
 {
     eta_ctrl_hdr ch;
     eta_tlv_index t;
     if (eta_ctrl_hdr_read(b, len, &ch) || eta_tlv_index_build(b, len, &t) < 0) return;
-    const uint8_t *id = ch.type == ETA_T_HELLO ? devid_of(&t) : NULL;
+    const uint8_t *id = ch.type == ETA_T_HELLO ? devid_of(&t) : NULL, *host = ch.type == ETA_T_HELLO ? hostid_of(&t) : NULL;
+    char nm[64] = { 0 };
+    if (ch.type == ETA_T_HELLO && t.v[ETA_TAG_NAME]) memcpy(nm, t.v[ETA_TAG_NAME], t.n[ETA_TAG_NAME] < sizeof nm - 1 ? t.n[ETA_TAG_NAME] : sizeof nm - 1);
     int pi = ch.type == ETA_T_HELLO ? rx_peers_match_hello(&h.pt, src, id) : rx_peers_by_addr(&h.pt, src);
     if (pi >= 0 && src->udp && rx_addr_same(src, &h.pt.p[pi].a)) {   /* answer the port it last used */
         h.pt.p[pi].a.in6.sin6_port = src->in6.sin6_port;
         if (rx_addr_same(src, &h.peer)) h.peer.in6.sin6_port = src->in6.sin6_port;
     }
     bool asks = ch.type == ETA_T_HELLO || ch.type == ETA_T_PROBE || ch.type == ETA_T_OPEN;
-    if (ch.type == ETA_T_HELLO) saw(src, &t);
+    bool fresh = ch.type == ETA_T_HELLO && saw(src, &t);
+    int same = h.paired && pi < 0 && id ? rx_peers_by_host(&h.pt, host) : -1;
+    if (same >= 0) {   /* revision 1.8: a new sender on a computer already paired pairs by itself (SPEC 11.3) */
+        char was[64];
+        snprintf(was, sizeof was, "%s", h.pt.p[same].name);
+        if ((pi = pair(src, id, host, nm)) >= 0) {
+            fprintf(stderr, "eta-rx: paired %s: same computer as %s\n", nm[0] ? nm : "a sender", was[0] ? was : "a paired sender");
+            caps_to_all();   /* it leaves the others' waiting lists */
+        }
+    } else if (fresh && h.paired && pi < 0) {
+        caps_to_all();   /* revision 1.8: tell the paired senders someone is waiting (CAPS WAITING) */
+    }
     if (h.paired && pi < 0) {
         if (asks) send_error(src, ETA_ERR_NOT_PAIRED, "not paired with this sender");
         return;
@@ -359,11 +422,9 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         int nv = eta_tlv_join(b, len, ETA_TAG_VERSIONS, vers, sizeof vers);
         if (nv <= 0) return;
         if (!memchr(vers, ETA_VERSION, (size_t)nv)) { send_error(src, ETA_ERR_UNSUPPORTED_VERSION, "no common version"); return; }
-        char nm[64] = { 0 };
-        if (t.v[ETA_TAG_NAME]) memcpy(nm, t.v[ETA_TAG_NAME], t.n[ETA_TAG_NAME] < sizeof nm - 1 ? t.n[ETA_TAG_NAME] : sizeof nm - 1);
         bool was_unpaired = !h.paired;
-        if (was_unpaired) pair(src, id, nm);   /* unpaired: the first sender to say HELLO pairs */
-        else heard_hello(pi, src, id, nm);     /* paired: its address, binding and name; it may have moved */
+        if (was_unpaired) pair(src, id, host, nm);   /* unpaired: the first sender to say HELLO pairs */
+        else heard_hello(pi, src, id, host, nm);     /* paired: its address, binding and name; it may have moved */
         if (rx_addr_same(src, &h.peer)) snprintf(h.peer_name, sizeof h.peer_name, "%s", nm);
         if (was_unpaired) go(h.caps.n ? IDLE : NO_DAC);
         send_caps(src);
@@ -414,7 +475,13 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             id[t.n[ETA_TAG_OUTPUT_ID]] = 0;
             err = apply_output(id);
         }
+        bool paired_one = false;
+        if (!err && t.v[ETA_TAG_PAIR_ID] && t.n[ETA_TAG_PAIR_ID] == ETA_DEVID_LEN) {   /* revision 1.8 */
+            err = apply_pair(t.v[ETA_TAG_PAIR_ID], h.pt.p[pi].name);
+            paired_one = !err;
+        }
         if (err) send_error(src, ETA_ERR_BAD_SETTING, err);
+        else if (paired_one) caps_to_all();   /* the new sender learns at once; the reply to src is among them */
         else send_caps(src);   /* the reply, even when nothing changed */
         break;
     }
@@ -729,7 +796,7 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         while (i < h.nseen && !rx_peer_is(&h.seen[i].a, h.seen[i].has_id, h.seen[i].id, cmd + 5)) i++;
         if (i == h.nseen) return ok_reply(o, cap, "unknown device");
         bool was_unpaired = !h.paired;
-        if (pair(&h.seen[i].a, h.seen[i].has_id ? h.seen[i].id : NULL, h.seen[i].name) < 0) return ok_reply(o, cap, "already 8 senders paired: unpair one first");   /* the seen entry carries the UDP port */
+        if (pair(&h.seen[i].a, h.seen[i].has_id ? h.seen[i].id : NULL, h.seen[i].has_host ? h.seen[i].host : NULL, h.seen[i].name) < 0) return ok_reply(o, cap, "already 8 senders paired: unpair one first");   /* the seen entry carries the UDP port */
         if (was_unpaired) go(h.caps.n ? IDLE : NO_DAC);
         send_caps(&h.seen[i].a);   /* tell the new sender at once */
         return ok_reply(o, cap, NULL);

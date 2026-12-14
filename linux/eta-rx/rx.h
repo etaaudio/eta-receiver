@@ -51,6 +51,8 @@ typedef struct {
     rx_addr a;                    /* last address and binding: sent to, and the only source accepted */
     bool has_id;                  /* its HELLO carried DEVICE_ID: known by id, and can move */
     uint8_t id[ETA_DEVID_LEN];
+    bool has_host;                /* revision 1.8: its HELLO carried HOST_ID, the computer it runs on (SPEC 11.3) */
+    uint8_t host[ETA_DEVID_LEN];
     char name[64];
 } rx_peer;
 typedef struct { rx_peer p[RX_MAX_PEERS]; int n; } rx_peers;
@@ -66,6 +68,7 @@ int         rx_peers_by_text(const rx_peers *t, const char *text);       /* hex 
 int         rx_peers_match_hello(const rx_peers *t, const rx_addr *src, const uint8_t *id);   /* id: NULL if none */
 unsigned    rx_peers_heard(rx_peers *t, int i, const rx_addr *src, const uint8_t *id);        /* RX_PEER_* */
 int         rx_peers_add(rx_peers *t, const rx_addr *a, const uint8_t *id);                  /* -1 when full */
+int         rx_peers_by_host(const rx_peers *t, const uint8_t *host);                       /* a peer on that computer, or -1 */
 void        rx_peers_del(rx_peers *t, int i);
 size_t      rx_peers_format(const rx_peers *t, char *buf, size_t cap);   /* the pairing file */
 void        rx_peers_parse(rx_peers *t, const char *buf, size_t len);
