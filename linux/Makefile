@@ -13,7 +13,7 @@ SEND_SRC := eta-send/main.c eta-send/net_tx.c eta-send/net_tx_udp.c $(COMMON)/et
 SEND_LINUX := eta-send/source_aloop.c eta-send/status.c eta-send/player.c $(COMMON)/eta_decode.c $(COMMON)/eta_flac.c
 
 RX_SRC := $(wildcard eta-rx/*.c) \
-          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c
+          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c $(COMMON)/eta_sync.c
 
 # DNS-SD (SPEC 2.6): libdns_sd.so.1 (Avahi's compat layer) is loaded at run time, so it is no build dependency.
 RX_LIBS := -ldl

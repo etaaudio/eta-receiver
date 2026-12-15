@@ -45,6 +45,14 @@ static uint64_t played(void)
     return sim.played_base + (uint64_t)d;
 }
 
+double sim_played(uint64_t *raw, uint64_t *written)
+{
+    *raw = raw_ns();
+    *written = sim.written;
+    if (!sim.running) return (double)sim.played_base;
+    return (double)sim.played_base + (double)(*raw - sim.t0) * 1e-9 * sim.rate * (1.0 + rx.sim_ppm / 1e6);
+}
+
 static int64_t delay(void)
 {
     uint64_t p = played();

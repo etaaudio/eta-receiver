@@ -65,4 +65,11 @@ uint32_t ring_take(ring_t *r, uint8_t *dst, uint32_t frames)
     return frames;
 }
 
+/* The previous frame is still in its slot (the ring holds 600 ms; puts reach at most 200 ms ahead). */
+void ring_repeat(ring_t *r)
+{
+    r->base--;
+    r->have[r->base % r->cap] = 1;
+}
+
 int64_t ring_ahead(const ring_t *r) { return (int64_t)(r->hi - r->base); }

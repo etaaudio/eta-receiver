@@ -33,6 +33,7 @@ static struct {
     eta_caps caps;
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
     uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try;
+    uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
     uint64_t rate_packets, rate_bytes;
     double pps, bps;
     struct { rx_addr a; bool has_id, has_host; uint8_t id[ETA_DEVID_LEN], host[ETA_DEVID_LEN]; char name[64]; uint64_t last; } seen[16];   /* senders heard (HELLO), newest first */
@@ -104,7 +105,20 @@ static void set_cfg(bool open, bool accepting, uint16_t gen, eta_format f, uint3
     rx.cfg.rate = rate;
     rx.cfg.paired = h.paired;
     rx.cfg.peer = h.peer;
+    if (!open || !accepting || gen != rx.cfg.gen) rx.cfg.has_target = false;   /* a SYNC target is per stream */
     rx.cfg.seq++;
+    pthread_mutex_unlock(&rx.cfg_mu);
+}
+
+/* Revision 1.9 (SPEC 10.3): follow the leader's lag, or (has = false) stop following. */
+static void set_target(bool has, int32_t ns)
+{
+    pthread_mutex_lock(&rx.cfg_mu);
+    if (rx.cfg.has_target != has || rx.cfg.target_ns != ns) {
+        rx.cfg.has_target = has;
+        rx.cfg.target_ns = ns;
+        rx.cfg.seq++;
+    }
     pthread_mutex_unlock(&rx.cfg_mu);
 }
 
@@ -234,6 +248,12 @@ static void send_status(const rx_snap *s)
         ADD(ETA_TAG_COUNTERS, c, 24);
         ADD(ETA_TAG_ARRIVAL_SUMMARY, a, 8);
         ADD(ETA_TAG_WRITE_SUMMARY, w, 8);
+        if (s->have_lag) {   /* revision 1.9: the group leader's lag is what its followers hold */
+            uint8_t l[8];
+            eta_put32(l, (uint32_t)s->lag_ns);
+            eta_put32(l + 4, s->slips);
+            ADD(ETA_TAG_SYNC_LAG, l, 8);
+        }
     }
     for (int i = 0; i < h.pt.n; i++) send_to(&h.pt.p[i].a);   /* waiting senders learn when we go IDLE */
 }
@@ -485,6 +505,17 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         else send_caps(src);   /* the reply, even when nothing changed */
         break;
     }
+    case ETA_T_SYNC: {   /* revision 1.9: we are a group follower; hold the leader's lag (SPEC 10.3) */
+        rx_cfg c = get_cfg();
+        if (!active || h.st != STREAMING || !t.v[ETA_TAG_GENERATION] || t.n[ETA_TAG_GENERATION] != 2 ||
+            eta_get16(t.v[ETA_TAG_GENERATION]) != c.gen || !t.v[ETA_TAG_TARGET_LAG] || t.n[ETA_TAG_TARGET_LAG] != 4) break;
+        int32_t ns = (int32_t)eta_get32(t.v[ETA_TAG_TARGET_LAG]);
+        if (ns <= 0 || ns > 1000000000) break;   /* not a lag any receiver could hold */
+        if (!c.has_target) fprintf(stderr, "eta-rx: following the group leader's lag, %.3f ms\n", ns * 1e-6);
+        set_target(true, ns);
+        h.target_at = rx_mono();
+        break;
+    }
     default:
         break;   /* ignored */
     }
@@ -598,6 +629,15 @@ static int build_status(char *o, size_t cap)
           (unsigned long long)s.committed, (long long)s.delay, (long long)s.ring_level,
           c.rate ? buffered * 1000.0 / c.rate : 0.0, s.running ? "true" : "false");
     } else P("null");
+    P(",\"sync\":");   /* revision 1.9 (SPEC 10.3) */
+    if (h.st == STREAMING && s.have_lag) {
+        P("{\"role\":\"%s\",\"lag_ns\":%d,\"slips\":%u,\"target_ns\":", c.has_target ? "follower" : "leader", (int)s.lag_ns, s.slips);
+        if (c.has_target) P("%d,\"error_ns\":%d}", (int)c.target_ns, (int)(s.lag_ns - c.target_ns)); else P("null,\"error_ns\":null}");
+    } else P("null");
+    if (rx.sink == &sim_sink && s.sim_raw_ns) {   /* the CI sync check: which test-signal frame plays at a CLOCK_MONOTONIC_RAW time */
+        P(",\"sim_play\":{\"raw_ns\":%llu,\"pos\":%.3f,\"signal\":", (unsigned long long)s.sim_raw_ns, s.sim_pos);
+        if (rx.verify && s.verify.synced) P("%.3f}", s.sim_pos - (double)s.verify.sig_pos0 + (double)s.verify.ts.start); else P("null}");
+    }
     P(",\"net\":{\"packets_per_s\":%.1f,\"bytes_per_s\":%.1f}", h.pps, h.bps);
     P(",\"counters\":{\"packets\":%llu,\"bytes\":%llu,\"gaps\":%u,\"late\":%u,\"too_far\":%u,\"underruns\":%u,"
       "\"sw_timestamps\":%u,\"wrong_generation\":%u,\"missing_cycles\":%u}",
@@ -898,6 +938,10 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             fprintf(stderr, "eta-rx: no audio for 2 s\n");
             set_cfg(false, false, c.gen, c.fmt, c.rate);
             go(IDLE);
+        }
+        if (c.has_target && now - h.target_at > 2000 * MS) {   /* the sender stopped sending SYNC: we lead, or play alone */
+            fprintf(stderr, "eta-rx: no SYNC for 2 s; no longer following a group leader\n");
+            set_target(false, 0);
         }
         if (h.paired && now >= h.next_status && (fresh || h.st != STREAMING)) {
             send_status(&s);

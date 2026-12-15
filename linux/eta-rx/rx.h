@@ -19,6 +19,7 @@
 #include "eta_format.h"
 #include "eta_histo.h"
 #include "eta_proto.h"
+#include "eta_sync.h"
 #include "eta_testsignal.h"
 #include "eta_tuning.h"
 
@@ -121,6 +122,7 @@ void     ring_reset(ring_t *r, eta_format f, uint32_t rate);
 int      ring_put(ring_t *r, uint64_t pos, const uint8_t *s, uint32_t frames);
 uint32_t ring_take(ring_t *r, uint8_t *dst, uint32_t frames);   /* silence for missing positions */
 int64_t  ring_ahead(const ring_t *r);
+void     ring_repeat(ring_t *r);   /* group sync: play the last frame taken again (SPEC 10.3) */
 
 /* ---- output: sim_sink.c (--no-alsa); alsa_out.c next ---- */
 typedef struct {
@@ -135,6 +137,9 @@ typedef struct {
     void     (*close)(void);                             /* helper: release the device (switching DACs) */
 } sink_ops;
 extern const sink_ops sim_sink, alsa_sink;
+/* --no-alsa only, poll thread: frames played (fractional) at CLOCK_MONOTONIC_RAW *raw_ns, and frames
+ * written, so the exact wire position playing is committed - written + played (the CI sync check). */
+double sim_played(uint64_t *raw_ns, uint64_t *written);
 
 /* Playback devices for `outputs` (alsa_out.c). id is stable across reboots and
  * replugging ("hw:CARD=E2,DEV=0"), unlike card numbers. */
@@ -164,6 +169,8 @@ typedef struct {
     uint32_t rate;
     bool paired;
     rx_addr peer;
+    bool has_target;       /* revision 1.9: a group follower, holding the leader's lag (SPEC 10.3) */
+    int32_t target_ns;
 } rx_cfg;
 
 enum { C_GAPS, C_LATE, C_FAR, C_UNDERRUN, C_SWTS, C_WRONGGEN };
@@ -175,6 +182,11 @@ typedef struct {
     uint32_t counters[6], missing_cycles;
     uint32_t drop_stranger, drop_closed, drop_header, drop_short;   /* audio dropped before the ring, by reason */
     uint64_t packets, bytes, last_audio_ns;
+    bool have_lag;         /* revision 1.9: the lag estimate (SPEC 10.3), DAC latency included */
+    int32_t lag_ns;
+    uint32_t slips;
+    uint64_t sim_raw_ns;   /* --no-alsa: the wire position (fractional) playing at this CLOCK_MONOTONIC_RAW time */
+    double sim_pos;
     verify_t verify;
 } rx_snap;
 
@@ -198,6 +210,7 @@ extern struct rx {
     _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */
     double sim_ppm;
+    int32_t dac_latency_ns;    /* config dac_latency_us: the DAC's own latency past the driver, for group sync */
     const char *alsa_device;   /* config alsa_device */
     const char *alsa_config;   /* config alsa_device as written (alsa_device may follow a picker choice) */
     const char *dac_label;     /* config dac_label: the name shown while alsa_config is in use */
