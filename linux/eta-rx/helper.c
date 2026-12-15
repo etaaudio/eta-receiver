@@ -939,7 +939,8 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             set_cfg(false, false, c.gen, c.fmt, c.rate);
             go(IDLE);
         }
-        if (c.has_target && now - h.target_at > 2000 * MS) {   /* the sender stopped sending SYNC: we lead, or play alone */
+        /* signed, like T_IDLE above: a SYNC handled after `now` was read stamps target_at later than it */
+        if (c.has_target && (int64_t)(now - h.target_at) > (int64_t)(2000 * MS)) {   /* the sender stopped sending SYNC: we lead, or play alone */
             fprintf(stderr, "eta-rx: no SYNC for 2 s; no longer following a group leader\n");
             set_target(false, 0);
         }
