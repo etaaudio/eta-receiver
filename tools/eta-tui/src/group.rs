@@ -82,7 +82,7 @@ pub fn draw_box(f: &mut Frame, area: Rect, members: &[Value]) {
         }
         Line::from(row)
     }).collect();
-    f.render_widget(Paragraph::new(lines).block(boxed(&format!("Group ({} receivers, the leader sets the clock; g to change)", members.len()))), area);
+    f.render_widget(Paragraph::new(lines).block(boxed(&format!("Group, beta ({} receivers, the leader sets the clock; g to change)", members.len()))), area);
 }
 
 /// The receiver's sync line (its `status` "sync"), when it is in a group.
@@ -176,7 +176,7 @@ pub fn draw_pick(f: &mut Frame, p: &Pick, msg: Option<&(String, bool)>) {
     lines.push(Line::from(Span::styled("↑↓ move   space tick (the first ticked leads)   Enter set   Esc close", gray)));
     lines.push(Line::from(Span::styled("Nothing ticked: one receiver. Followers slip frames to stay in sync.", gray)));
     let h = lines.len() as u16 + 2;
-    popup(f, 84, h, "Group: play to these receivers in sync", lines);
+    popup(f, 84, h, "Group (beta): play to these receivers in sync", lines);
 }
 
 /// `eta-tui group [<receiver>,...]`: show the group, or set it. Returns the exit code.
