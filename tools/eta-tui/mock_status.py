@@ -7,6 +7,7 @@ Then:  eta-tui --socket <socket_path>
 Stop it (Ctrl-C) to see the TUI's "not connected" screen.
 Sender role: `interface <x>` switches the reported interface; choosing a Wi-Fi one
 reports a fake NOT_PAIRED error so that path can be exercised. `unpair` clears it.
+Sender role: `group a,b` (revision 1.9) sets the receivers to play to in sync; `group` alone, one receiver.
 Both roles: `peers`, `pair <id>`, `unpair`; pairing the `refused` device fails, to
 exercise that path.
 """
@@ -47,6 +48,7 @@ SEEN = {
         {"id": "2c:cf:67:44:55:66", "mac": "2c:cf:67:44:55:66", "name": "den-rx", "detail": "Schiit Unison Modius E"},
     ],
 }
+group = []   # sender: the `group` selectors; empty = one receiver
 pairing = {"paired": SEEN[role][0]["id"], "refused": SEEN[role][1]["id"]}
 
 
@@ -58,7 +60,11 @@ def peers():
     paired = next((dict(d) for d in SEEN[role] if d["id"] == pairing["paired"]), None)
     if paired:
         paired = {k: paired[k] for k in ("id", "mac", "name")}
-    return {"ok": True, "paired": paired, "seen": seen}
+    r = {"ok": True, "paired": paired, "seen": seen}
+    if role == "sender":   # revision 1.9: the paired members
+        r["group"] = [{"id": d["id"], "name": d["name"]} for d in SEEN[role] if d["name"] in group or d["id"] in group] \
+            if group else ([{"id": paired["id"], "name": paired["name"]}] if paired else [])
+    return r
 
 
 def pair_cmd(cmd):
@@ -107,6 +113,8 @@ def receiver_status():
         "arrival_us": {"p50": 500, "p99": 520, "p999": 560, "max": 830, "count": packets},
         "write_us": {"p50": 500, "p99": 500, "p999": 510, "max": 520, "count": packets},
         "verify": {"synced": True, "checked": played, "mismatches": 0, "missing": 0},
+        "sync": {"role": "follower", "lag_ns": 51200000, "slips": int(t * 4), "target_ns": 51200000 + 9000,
+                 "error_ns": int(random.uniform(-40000, 40000))},
         "future_field": "clients must ignore this",
     }
 
@@ -136,6 +144,13 @@ def sender_status():
     }
     if sender["error"]:
         st["last_error"] = sender["error"]
+    st["group"] = None if not group else [
+        {"select": g, "id": "a1b2c3d4e5f6071%d" % i, "name": g, "dac": "USB Audio DAC",
+         "state": "STREAMING" if i < 2 else "DISCOVERING", "role": "leader" if i == 0 else "follower" if i < 2 else "waiting",
+         "lag_ms": 51.2 if i < 2 else None, "sync_error_us": 0 if i == 0 else round(random.uniform(-60, 60), 1) if i < 2 else None,
+         "slips": 0 if i == 0 else int(t * 4), "gaps": 0, "underruns": 0,
+         "last_error": None if i < 2 else "busy: another sender has it"}
+        for i, g in enumerate(group)]
     return st
 
 
@@ -156,6 +171,9 @@ def handle(cmd):
         return {"ok": False, "error": "unknown command"}
     if cmd == "status":
         return sender_status()
+    if cmd == "group" or cmd.startswith("group "):
+        group[:] = [x.strip() for x in cmd[6:].split(",") if x.strip()]
+        return {"ok": True}
     if cmd == "interfaces":
         return {"ok": True, "mode": sender["mode"],
                 "interfaces": [dict(i, selected=(i["name"] == sender["iface"])) for i in IFACES]}

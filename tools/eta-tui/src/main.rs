@@ -6,6 +6,7 @@
 //! unknown fields need no special handling: a missing value shows as "—".
 
 mod files;
+mod group;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -122,6 +123,7 @@ struct App {
     buffer_pick: Option<usize>,   // receiver: the buffer level picker's selected row
     cycle_pick: Option<usize>,    // sender: the send cycle picker's selected row
     pairing: Option<Pairing>,
+    group_pick: Option<group::Pick>,   // sender: the group picker (g)
     unpair_confirm: bool,
     msg: Option<(String, bool)>, // text, is_error
     browser: Option<files::Browser>,
@@ -202,6 +204,17 @@ impl App {
                 self.outputs = Some(Outputs { items, sel });
             }
             Err(e) => self.msg = Some((format!("outputs: {e}"), true)),
+        }
+    }
+
+    /// The group picker (revision 1.9 senders): members, then receivers heard lately.
+    fn open_group(&mut self) {
+        match self.status.as_ref() {
+            Ok(v) if group::supported(v) => {
+                let peers = command(&self.socket, "peers").ok();
+                self.group_pick = Some(group::Pick::open(v, peers.as_ref()));
+            }
+            _ => self.msg = Some(("this sender has no groups (older than revision 1.9)".into(), true)),
         }
     }
 
@@ -313,6 +326,22 @@ impl App {
             }
             return false;
         }
+        if let Some(g) = &mut self.group_pick {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.group_pick = None,
+                KeyCode::Up | KeyCode::Char('k') => g.sel = g.sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => g.sel = (g.sel + 1).min(g.rows.len().saturating_sub(1)),
+                KeyCode::Char(' ') => g.toggle(),
+                KeyCode::Enter => {
+                    let cmd = g.command();
+                    self.group_pick = None;
+                    let done = if cmd == "group" { "one receiver, as before groups".to_string() } else { format!("{cmd} (the first leads)") };
+                    self.run(&cmd, &done);
+                }
+                _ => {}
+            }
+            return false;
+        }
         if let Some(sel) = self.cycle_pick {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.cycle_pick = None,
@@ -414,6 +443,7 @@ impl App {
                 self.buffer_pick = Some(BUFFERS.iter().position(|b| b.0 >= cur).unwrap_or(1));
             }
             KeyCode::Char('p') => self.open_pairing(),
+            KeyCode::Char('g') if self.sender() => self.open_group(),
             KeyCode::Char('u') => self.unpair_confirm = true,
             _ => {}
         }
@@ -576,6 +606,9 @@ fn draw(f: &mut Frame, app: &App) {
     if let Some(sel) = app.cycle_pick {
         draw_cycle_pick(f, app, sel);
     }
+    if let Some(g) = &app.group_pick {
+        group::draw_pick(f, g, app.msg.as_ref());
+    }
     if let Some(p) = &app.pairing {
         draw_pairing(f, app, p);
     }
@@ -647,6 +680,9 @@ fn draw_receiver(f: &mut Frame, app: &App, v: &Value) {
     if num(v, &["arrival_us", "count"]).unwrap_or(0.0) > 0.0 {
         health.push(Line::from(vec![Span::styled(format!("{:<12}", "timing"), Style::default().fg(Color::DarkGray)), Span::raw("worst 1 in 1000: "), timing_span(num(v, &["arrival_us", "p999"]), 0, num(v, &["stream", "cycle_us"]).unwrap_or(CYCLE_US)), Span::raw(" µs")]));
     }
+    if let Some(l) = group::receiver_line(v) {   // revision 1.9: in a group
+        health.push(l);
+    }
     if let (Some(p), Some(r)) = (num(v, &["stream", "played_pos"]), num(v, &["stream", "rate"])) {
         if r > 0.0 { let t = (p / r) as u64; health.push(kv("played", format!("{}:{:02}", t / 60, t % 60))); }
     }
@@ -696,11 +732,13 @@ fn sender_verdict(v: &Value) -> (String, Color) {
 
 fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     let err = get(v, &["last_error"]).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let [head, errl, mid, gauge, spark, foot] = Layout::vertical([
+    let members = group::members(v);
+    let [head, errl, mid, gauge, grp, spark, foot] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(if err.is_some() { 1 } else { 0 }),
         Constraint::Length(8),
         Constraint::Length(3),
+        Constraint::Length(if members.is_empty() { 0 } else { members.len() as u16 + 2 }),
         Constraint::Min(4),
         Constraint::Length(1),
     ])
@@ -763,6 +801,9 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
 
     let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
     level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms, b to change)"), num(v, &["level_ms"]), target);
+    if !members.is_empty() {
+        group::draw_box(f, grp, &members);
+    }
 
     let pl = get(v, &["player"]).filter(|p| !p.is_null());
     let count = pl.and_then(|p| num(p, &["count"])).unwrap_or(0.0) as usize;
@@ -773,7 +814,11 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
         f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
     }
 
-    let keys = if pl.is_some() { "q quit  space pause  < > tracks  ← → seek  x stop  f files  b buffer  o DAC  c cycle" } else { "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair" };
+    let keys = match (pl.is_some(), group::supported(v)) {
+        (true, _) => "q quit  space pause  < > tracks  ← → seek  x stop  f files  b buffer  o DAC  c cycle",
+        (false, true) => "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  g group  u unpair",
+        (false, false) => "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair",
+    };
     footer(f, foot, app, keys);
 }
 
@@ -1022,7 +1067,7 @@ fn draw_disconnected(f: &mut Frame, socket: &str, why: &str) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: eta-tui [--socket <path>] [play <files or folders>...] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  --once-cycle    the same, with the sender's cycle picker open\n  play <files or folders>  start playing them on this sender (FLAC, WAV, AIFF, DSF, DFF; folders\n                  play in name order, up to 200 tracks), then watch; f in the view picks files\n  default socket: {}", default_socket()
+        "usage: eta-tui [--socket <path>] [play <files or folders>... | group [<receiver>,... | --off]] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle | --once-group] [--svg <file>] [--wait <s>]\n  --svg <file>    save the frame as an SVG picture instead of printing it\n  --wait <s>      poll this long first, so the history graph has data\n  --once          print one frame as text and exit (for scripts and tests)\n  --once-picker   the same, with the output-path picker open (sender only)\n  --once-pairing  the same, with the pairing popup open\n  --once-outputs  the same, with the receiver's output (DAC) picker open\n  --once-buffer   the same, with the receiver's buffer level picker open\n  --once-cycle    the same, with the sender's cycle picker open\n  --once-group    the same, with the sender's group picker open\n  play <files or folders>  start playing them on this sender (FLAC, WAV, AIFF, DSF, DFF; folders\n                  play in name order, up to 200 tracks), then watch; f in the view picks files\n  group           show the receivers this sender plays to in sync: role, sync error, slips\n  group <a>,<b>   play to these receivers in sync (a NAME, or 8+ hex digits of the DEVICE_ID);\n                  the first leads the clock; g in the view picks them. group --off: one receiver\n  default socket: {}", default_socket()
     );
     std::process::exit(2)
 }
@@ -1102,6 +1147,7 @@ fn print_frame(app: &App, svg: Option<&str>) -> std::io::Result<()> {
 fn main() -> std::io::Result<()> {
     let mut socket = default_socket();
     let (mut once, mut once_picker, mut once_pairing, mut once_outputs, mut once_buffer, mut once_cycle) = (false, false, false, false, false, false);
+    let mut once_group = false;
     let (mut svg, mut wait): (Option<String>, f64) = (None, 0.0);
     let mut to_play: Option<Vec<PathBuf>> = None;
     let mut args = std::env::args().skip(1);
@@ -1112,6 +1158,10 @@ fn main() -> std::io::Result<()> {
         }
         match a.as_str() {
             "play" => to_play = Some(Vec::new()),
+            "group" => {   // a command, not a view: the rest are receivers
+                let rest: Vec<String> = args.collect();
+                std::process::exit(group::cli(&socket, &rest));
+            }
             "--socket" => socket = args.next().unwrap_or_else(|| usage()),
             "--once" => once = true,
             "--once-picker" => once_picker = true,
@@ -1119,6 +1169,7 @@ fn main() -> std::io::Result<()> {
             "--once-outputs" => once_outputs = true,
             "--once-buffer" => once_buffer = true,
             "--once-cycle" => once_cycle = true,
+            "--once-group" => once_group = true,
             "--svg" => { svg = Some(args.next().unwrap_or_else(|| usage())); once = true; }
             "--wait" => wait = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             _ => usage(),
@@ -1133,6 +1184,7 @@ fn main() -> std::io::Result<()> {
         buffer_pick: None,
         cycle_pick: None,
         pairing: None,
+        group_pick: None,
         unpair_confirm: false,
         msg: None,
         browser: None,
@@ -1156,7 +1208,10 @@ fn main() -> std::io::Result<()> {
         app.poll();
     }
 
-    if once || once_picker || once_pairing || once_outputs || once_buffer || once_cycle {
+    if once || once_picker || once_pairing || once_outputs || once_buffer || once_cycle || once_group {
+        if once_group {
+            app.open_group();
+        }
         if once_buffer {
             app.key(KeyCode::Char('b'));
         }
