@@ -229,6 +229,7 @@ extern struct rx {
     _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */
     double sim_ppm[RX_MAX_DACS];   /* config sim_ppm: one simulated DAC per value (--no-alsa) */
+    bool dac_quiet_start;      /* config dac_quiet_start: followers start on silence, then join aligned */
     int32_t dac_latency_ns;    /* config dac_latency_us: a DAC's own latency past the driver, unless `latency` set it */
     _Atomic int32_t lat_ns[RX_MAX_DACS];   /* each DAC's: group sync uses the leader's, a follower DAC its own */
     char dev[RX_MAX_DACS][64]; /* the DACs in use: config alsa_device, or an `output` choice; dev[0] leads */

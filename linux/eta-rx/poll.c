@@ -103,11 +103,17 @@ static void followers(double lead, uint64_t lead_ns)
         double off = (double)(atomic_load_explicit(&rx.lat_ns[d], memory_order_relaxed) -
                               atomic_load_explicit(&rx.lat_ns[0], memory_order_relaxed)) * 1e-9 * p.cfg.rate;
         if (!x->running) {   /* start on silence, holding the ring where the leader reads */
-            ring_seek(&rx.ring, d, rx.ring.base);
-            rx.ring.mute[d] = UINT32_MAX;
+            if (rx.dac_quiet_start) {
+                ring_seek(&rx.ring, d, rx.ring.base);
+                rx.ring.mute[d] = UINT32_MAX;
+            } else {   /* dac_quiet_start = off: play at once from where the leader plays now; slips make up the start delay */
+                double at = lead + (double)(rx_mono() - lead_ns) * 1e-9 * p.cfg.rate + off;
+                ring_seek(&rx.ring, d, at > 0 ? (uint64_t)(at + 0.5) : 0);
+            }
             rx.sink->fill(d, &rx.ring, p.fill);
             rx.sink->start(d);
-            x->running = x->priming = true;
+            x->running = true;
+            x->priming = rx.dac_quiet_start;
             x->start_ns = rx_mono();
             x->sync.have = false;
             continue;
