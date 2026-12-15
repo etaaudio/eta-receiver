@@ -35,8 +35,9 @@ static struct {
     const char *name;
     eta_caps caps;
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
-    uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try;
+    uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try, next_outputs;
     uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
+    uint64_t outputs_hash;   /* the devices CAPS OUTPUTS listed last: a DAC plugged in or out changes it */
     uint64_t rate_packets, rate_bytes;
     double pps, bps;
     struct { rx_addr a; bool has_id, has_host; uint8_t id[ETA_DEVID_LEN], host[ETA_DEVID_LEN]; char name[64]; uint64_t last; } seen[16];   /* senders heard (HELLO), newest first */
@@ -1101,6 +1102,19 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                     caps_to_all();   /* SPEC 12.2: NO_DAC + DAC found -> send CAPS */
                 }
             }
+        }
+        if (h.paired && rx.sink == &alsa_sink && now >= h.next_outputs) {   /* SPEC 1.5: a device came or went: */
+            h.next_outputs = now + 2000 * MS;                               /* the paired senders' DAC lists follow */
+            rx_output o[8];
+            int k = alsa_outputs(o, 8);
+            uint64_t x = 1469598103934665603ULL;
+            for (int i = 0; i < k; i++)
+                for (const char *c = o[i].id; *c; c++) x = (x ^ (uint8_t)*c) * 1099511628211ULL;
+            if (h.outputs_hash && x != h.outputs_hash) {
+                fprintf(stderr, "eta-rx: playback devices changed (%d now)\n", k);
+                caps_to_all();
+            }
+            h.outputs_hash = x;
         }
         status_serve(handle_cmd);
         if (rx.dnssd) dnssd_announce(h.name, rx.ifname, h.devid, rx.net.udp_fd >= 0, true);   /* re-registers only on a change or after an error */
