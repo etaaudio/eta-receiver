@@ -122,7 +122,8 @@ void     ring_reset(ring_t *r, eta_format f, uint32_t rate);
 int      ring_put(ring_t *r, uint64_t pos, const uint8_t *s, uint32_t frames);
 uint32_t ring_take(ring_t *r, uint8_t *dst, uint32_t frames);   /* silence for missing positions */
 int64_t  ring_ahead(const ring_t *r);
-void     ring_repeat(ring_t *r);   /* group sync: play the last frame taken again (SPEC 10.3) */
+void     ring_repeat(ring_t *r, uint32_t n);   /* group sync: play the last n frames taken again (SPEC 10.3) */
+bool     ring_dop(const ring_t *r);             /* the stream carries DoP markers */
 
 /* ---- output: sim_sink.c (--no-alsa); alsa_out.c next ---- */
 typedef struct {

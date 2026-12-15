@@ -65,11 +65,24 @@ uint32_t ring_take(ring_t *r, uint8_t *dst, uint32_t frames)
     return frames;
 }
 
-/* The previous frame is still in its slot (the ring holds 600 ms; puts reach at most 200 ms ahead). */
-void ring_repeat(ring_t *r)
+/* The previous frames are still in their slots (the ring holds 600 ms; puts reach at most 200 ms ahead). */
+void ring_repeat(ring_t *r, uint32_t n)
 {
-    r->base--;
-    r->have[r->base % r->cap] = 1;
+    for (; n && r->base; n--) {
+        r->base--;
+        r->have[r->base % r->cap] = 1;
+    }
+}
+
+/* DoP (DSD over PCM): the top byte of every sample alternates 0x05 / 0xFA. Looks at the
+ * last two frames taken, which are still in their slots. */
+bool ring_dop(const ring_t *r)
+{
+    int top = r->f == ETA_FMT_S32_LE ? 3 : r->f == ETA_FMT_S24_3LE || r->f == ETA_FMT_S24_LE ? 2 : -1;
+    if (top < 0 || r->base < 2) return false;
+    uint8_t a = r->buf[(size_t)((r->base - 2) % r->cap) * r->bpf + top];
+    uint8_t b = r->buf[(size_t)((r->base - 1) % r->cap) * r->bpf + top];
+    return (a == 0x05 && b == 0xFA) || (a == 0xFA && b == 0x05);
 }
 
 int64_t ring_ahead(const ring_t *r) { return (int64_t)(r->hi - r->base); }

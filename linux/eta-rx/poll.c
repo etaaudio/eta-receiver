@@ -152,10 +152,11 @@ static int64_t output_cycle(uint64_t now)
      * USB DAC frees space only once per period, so most cycles write nothing. */
     eta_histo_add(&rx.write, (uint32_t)((now - p.last_write) / 1000));
     p.last_write = now;
-    if (follow) {   /* SPEC 10.3: a follower slips one frame to hold the leader's lag */
+    if (follow) {   /* SPEC 10.3: a follower slips one frame (two for DoP) to hold the leader's lag */
+        p.sync.step = ring_dop(&rx.ring) ? 2 : 1;
         int r = eta_sync_slip(&p.sync, p.cfg.target_ns, rx.dac_latency_ns);
-        if (r == ETA_SLIP_DROP) ring_take(&rx.ring, NULL, 1);
-        else if (r == ETA_SLIP_REPEAT) ring_repeat(&rx.ring);
+        if (r == ETA_SLIP_DROP) ring_take(&rx.ring, NULL, p.sync.step);
+        else if (r == ETA_SLIP_REPEAT) ring_repeat(&rx.ring, p.sync.step);
         else if (r == ETA_SLIP_REALIGN) {   /* restart on target by the start rule */
             rx.sink->stop();
             rx.sink->reset();
