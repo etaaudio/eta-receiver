@@ -28,7 +28,8 @@ static struct {
         bool running;
         eta_sync sync;
         uint32_t underruns, restarts, drops, repeats;
-        double adj_ns;      /* learned at each restart: how late it lands after start (a USB DAC's start delay) */
+        bool priming;       /* started on silence, not yet aligned */
+        uint64_t start_ns;
     } f[RX_MAX_DACS];
 } p;
 
@@ -37,6 +38,9 @@ static struct {
  * ~4 ppm of real drift. */
 #define RX_DAC_TAU_NS  4000000000ull
 #define RX_DAC_BAND_NS 20000
+/* A USB DAC starts a varying 0-1 ms late (the Eitr 2: 0.2..1 ms from one start to the next), so a
+ * follower starts on silence and, once its timestamps say where it plays, joins on the leader's frame. */
+#define RX_DAC_PRIME_NS 100000000ull
 
 static void stop_follower(int d);
 
@@ -98,12 +102,13 @@ static void followers(double lead, uint64_t lead_ns)
         }
         double off = (double)(atomic_load_explicit(&rx.lat_ns[d], memory_order_relaxed) -
                               atomic_load_explicit(&rx.lat_ns[0], memory_order_relaxed)) * 1e-9 * p.cfg.rate;
-        if (!x->running) {   /* start where the leader plays now, plus the latency difference */
-            double at = lead + (double)(rx_mono() - lead_ns) * 1e-9 * p.cfg.rate + off + x->adj_ns * 1e-9 * p.cfg.rate;
-            ring_seek(&rx.ring, d, at > 0 ? (uint64_t)(at + 0.5) : 0);
+        if (!x->running) {   /* start on silence, holding the ring where the leader reads */
+            ring_seek(&rx.ring, d, rx.ring.base);
+            rx.ring.mute[d] = UINT32_MAX;
             rx.sink->fill(d, &rx.ring, p.fill);
             rx.sink->start(d);
-            x->running = true;
+            x->running = x->priming = true;
+            x->start_ns = rx_mono();
             x->sync.have = false;
             continue;
         }
@@ -114,6 +119,20 @@ static void followers(double lead, uint64_t lead_ns)
             stop_follower(d);
             continue;
         }
+        if (x->priming) {
+            if (rx_mono() - x->start_ns >= RX_DAC_PRIME_NS) {
+                /* the next frame written plays after the q queued (silent) ones: make it the frame
+                 * the leader plays then, plus the latency difference */
+                double at = lead + ((double)t - (double)lead_ns) * 1e-9 * p.cfg.rate + off + (double)q;
+                ring_seek(&rx.ring, d, at > 0 ? (uint64_t)(at + 0.5) : 0);
+                rx.ring.mute[d] = 0;
+                x->priming = false;
+            } else {
+                ring_seek(&rx.ring, d, rx.ring.base);   /* keep holding the ring only from here */
+            }
+            if ((int64_t)p.fill > q) rx.sink->fill(d, &rx.ring, (uint32_t)((int64_t)p.fill - q));
+            continue;
+        }
         /* how late it plays (frames): the leader's position at t, plus the latency difference, less its own */
         double late = lead + ((double)t - (double)lead_ns) * 1e-9 * p.cfg.rate + off - ((double)rx.ring.cur[d] - (double)q);
         eta_sync_sample(&x->sync, rx.ring.base, (double)rx.ring.base - late, t);
@@ -121,9 +140,7 @@ static void followers(double lead, uint64_t lead_ns)
         int r = eta_sync_slip(&x->sync, 0, 0);
         if (r == ETA_SLIP_DROP) { ring_take_dac(&rx.ring, d, NULL, x->sync.step); x->drops++; }
         else if (r == ETA_SLIP_REPEAT) { ring_seek(&rx.ring, d, rx.ring.cur[d] - x->sync.step); x->repeats++; }
-        else if (r == ETA_SLIP_REALIGN) {   /* start that much further on next time, so a restart lands on target */
-            x->adj_ns += x->sync.lag * 1e9 / p.cfg.rate;
-            if (x->adj_ns > 50e6 || x->adj_ns < -50e6) x->adj_ns = 0;
+        else if (r == ETA_SLIP_REALIGN) {   /* restart: it starts on silence and joins aligned */
             x->restarts++;
             stop_follower(d);
             continue;

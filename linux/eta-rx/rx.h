@@ -116,6 +116,7 @@ typedef struct {
     uint64_t tail;    /* lowest position some DAC still needs: min(base, live follower cursors) */
     uint64_t cur[RX_MAX_DACS];   /* follower DACs' cursors (cur[0] unused: the leader's is base) */
     uint8_t live;     /* follower cursors that hold the ring */
+    uint32_t mute[RX_MAX_DACS];   /* follower DACs: silent frames to give before reading again (a start) */
     uint32_t gaps;
     bool in_gap;
 } ring_t;
@@ -127,6 +128,7 @@ int      ring_put(ring_t *r, uint64_t pos, const uint8_t *s, uint32_t frames);
 uint32_t ring_take(ring_t *r, uint8_t *dst, uint32_t frames);   /* the leader DAC; silence for missing positions */
 uint32_t ring_take_dac(ring_t *r, int d, uint8_t *dst, uint32_t frames);   /* DAC d: 0 = leader (ring_take) */
 void     ring_seek(ring_t *r, int d, uint64_t pos);   /* follower DAC d reads from pos on, and holds the ring */
+/* ring_take_dac on a follower gives r->mute[d] silent frames first, without moving its cursor */
 void     ring_release(ring_t *r, int d);              /* follower DAC d stopped: no longer holds the ring */
 int64_t  ring_ahead(const ring_t *r);
 void     ring_repeat(ring_t *r, uint32_t n);   /* group sync: play the last n frames taken again (SPEC 10.3) */

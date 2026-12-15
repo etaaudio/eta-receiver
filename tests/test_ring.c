@@ -36,8 +36,11 @@ int main(void)
     for (int i = 10; i < 30; i++) assert(take(0) == i);
     ring_seek(&r, 1, 12);                          /* the follower holds the ring at 12 */
     assert(r.tail == 12 && take(1) == 12 && r.tail == 13);
+    r.mute[1] = 2;                                 /* starting on silence: the cursor waits */
+    assert(take(1) == 0 && take(1) == 0 && r.cur[1] == 13 && take(1) == 13);
+    r.cur[1] = 12;
     ring_release(&r, 1);
-    assert(r.tail == 30);
+    assert(r.tail == 30 && r.mute[1] == 0);
     ring_seek(&r, 1, 20);                          /* starting behind the leader: frames it already took */
     for (int i = 20; i < 30; i++) assert(take(1) == i);
     for (int i = 30; i < 80; i++) assert(take(0) == i);

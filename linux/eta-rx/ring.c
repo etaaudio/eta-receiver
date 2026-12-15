@@ -21,6 +21,7 @@ void ring_reset(ring_t *r, eta_format f, uint32_t rate)
     memset(r->have, 0, r->cap);
     r->base = r->hi = r->tail = 0;
     memset(r->cur, 0, sizeof r->cur);
+    memset(r->mute, 0, sizeof r->mute);
     r->live = 0;
     r->gaps = 0;
     r->in_gap = false;
@@ -65,7 +66,13 @@ static void retail(ring_t *r)
 uint32_t ring_take_dac(ring_t *r, int d, uint8_t *dst, uint32_t frames)
 {
     uint64_t *c = d ? &r->cur[d] : &r->base;
-    for (uint32_t k = 0; k < frames; k++, (*c)++) {
+    uint32_t k = 0;
+    if (d && r->mute[d]) {   /* a follower starting: silence until it knows where it plays */
+        k = frames < r->mute[d] ? frames : r->mute[d];
+        if (dst) eta_silence(r->f, dst, k);
+        r->mute[d] -= k;
+    }
+    for (; k < frames; k++, (*c)++) {
         uint32_t i = (uint32_t)(*c % r->cap);
         uint8_t *o = dst ? dst + (size_t)k * r->bpf : NULL;
         if (r->have[i] == 1) {
@@ -101,6 +108,7 @@ void ring_seek(ring_t *r, int d, uint64_t pos)
 void ring_release(ring_t *r, int d)
 {
     r->live &= (uint8_t)~(1u << d);
+    r->mute[d] = 0;
     retail(r);
 }
 
