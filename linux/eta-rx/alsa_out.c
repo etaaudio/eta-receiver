@@ -18,7 +18,8 @@ static struct {
     _Atomic(snd_pcm_t *) h;
     _Atomic int busy;              /* polling thread is inside a call */
     snd_pcm_uframes_t buffer;
-} a;
+    bool mono;                     /* its timestamps are CLOCK_MONOTONIC */
+} a[RX_MAX_DACS];               /* revision 1.10: one per DAC in use; [0] leads */
 
 static snd_pcm_format_t alsa_fmt(eta_format f)
 {
@@ -53,7 +54,7 @@ static void caps(eta_caps *c)
     snd_pcm_hw_params_t *p;
     c->n = 0;
     rx.dac_name[0] = 0;
-    if (snd_pcm_open(&h, rx.alsa_device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) return;
+    if (snd_pcm_open(&h, rx.dev[0], SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) return;
     snd_pcm_hw_params_alloca(&p);
     for (size_t i = 0; i < 4; i++)
         for (size_t k = 0; k < sizeof pcm_rates / sizeof pcm_rates[0]; k++)
@@ -70,20 +71,20 @@ static void caps(eta_caps *c)
     }
     /* dac_label names what Linux can't see, such as the DAC on an S/PDIF HAT's output; it
      * belongs to the configured device, so a DAC picked in eta-tui shows its own name. */
-    if (rx.dac_name[0] && rx.dac_label && rx.dac_label[0] && rx.alsa_config && !strcmp(rx.alsa_device, rx.alsa_config))
+    if (rx.dac_name[0] && rx.dac_label && rx.dac_label[0] && !strcmp(rx.dev[0], rx.alsa_config))
         snprintf(rx.dac_name, sizeof rx.dac_name, "%s", rx.dac_label);
     snd_pcm_close(h);
 }
 
 /* Helper: take the handle away from the polling thread, wait until it is out, close. */
-static void close_(void)
+static void close_(int d)
 {
-    snd_pcm_t *h = atomic_exchange(&a.h, NULL);
-    while (atomic_load(&a.busy)) sched_yield();
+    snd_pcm_t *h = atomic_exchange(&a[d].h, NULL);
+    while (atomic_load(&a[d].busy)) sched_yield();
     if (h) snd_pcm_close(h);
 }
 
-static int open_(eta_format f, uint32_t rate)
+static int open_(int d, eta_format f, uint32_t rate)
 {
     snd_pcm_t *h;
     snd_pcm_hw_params_t *p;
@@ -95,69 +96,84 @@ static int open_(eta_format f, uint32_t rate)
         if (buffer < 4 * period) buffer = 4 * period;
     }
     snd_pcm_uframes_t boundary;
-    close_();
-    if (snd_pcm_open(&h, rx.alsa_device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) return ETA_ERR_NO_DAC;
+    close_(d);
+    if (d >= rx.ndev || snd_pcm_open(&h, rx.dev[d], SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0) return ETA_ERR_NO_DAC;
     snd_pcm_hw_params_alloca(&p);
     snd_pcm_sw_params_alloca(&sw);
     if (base_params(h, p, f, rate) < 0) { snd_pcm_close(h); return ETA_ERR_UNSUPPORTED_FORMAT; }
     if (snd_pcm_hw_params_set_period_time_near(h, p, &period, NULL) < 0 ||
         snd_pcm_hw_params_set_buffer_time_near(h, p, &buffer, NULL) < 0 || snd_pcm_hw_params(h, p) < 0 ||
-        snd_pcm_hw_params_get_buffer_size(p, &a.buffer) < 0 || snd_pcm_sw_params_current(h, sw) < 0 ||
+        snd_pcm_hw_params_get_buffer_size(p, &a[d].buffer) < 0 || snd_pcm_sw_params_current(h, sw) < 0 ||
         snd_pcm_sw_params_get_boundary(sw, &boundary) < 0 ||
         snd_pcm_sw_params_set_start_threshold(h, sw, boundary) < 0 ||   /* only snd_pcm_start starts it */
-        snd_pcm_sw_params(h, sw) < 0 || snd_pcm_prepare(h) < 0) {
+        snd_pcm_sw_params_set_tstamp_mode(h, sw, SND_PCM_TSTAMP_ENABLE) < 0) {
         snd_pcm_close(h);
         return ETA_ERR_UNSUPPORTED_FORMAT;
     }
-    atomic_store(&a.h, h);
+    /* Revision 1.10: follower DACs are held to the leader by their positions at one instant: the
+     * hardware pointer's timestamp, on CLOCK_MONOTONIC, says when each position was true. */
+    a[d].mono = snd_pcm_sw_params_set_tstamp_type(h, sw, SND_PCM_TSTAMP_TYPE_MONOTONIC) == 0;
+    if (snd_pcm_sw_params(h, sw) < 0 || snd_pcm_prepare(h) < 0) {
+        snd_pcm_close(h);
+        return ETA_ERR_UNSUPPORTED_FORMAT;
+    }
+    atomic_store(&a[d].h, h);
     return 0;
 }
 
 /* Polling thread: the handle, or NULL while the helper reopens. */
-static snd_pcm_t *enter(void)
+static snd_pcm_t *enter(int d)
 {
-    atomic_store(&a.busy, 1);
-    snd_pcm_t *h = atomic_load(&a.h);
-    if (!h) atomic_store(&a.busy, 0);
+    atomic_store(&a[d].busy, 1);
+    snd_pcm_t *h = atomic_load(&a[d].h);
+    if (!h) atomic_store(&a[d].busy, 0);
     return h;
 }
-static void leave(void) { atomic_store(&a.busy, 0); }
+static void leave(int d) { atomic_store(&a[d].busy, 0); }
 
-static int64_t delay(void)
+static int64_t delay(int d, uint64_t *at)
 {
-    snd_pcm_t *h = enter();
+    if (at) *at = rx_mono();
+    snd_pcm_t *h = enter(d);
     if (!h) return 0;
     snd_pcm_sframes_t avail = snd_pcm_avail_update(h);
-    leave();
-    if (avail < 0 || (snd_pcm_uframes_t)avail > a.buffer) return -1;   /* -EPIPE: underrun */
-    return (int64_t)(a.buffer - (snd_pcm_uframes_t)avail);
+    snd_pcm_uframes_t av;
+    snd_htimestamp_t ts;
+    /* the queue as of the last hardware pointer update, and when that was (no system call: mmap'd status) */
+    if (at && avail >= 0 && a[d].mono && snd_pcm_htimestamp(h, &av, &ts) == 0 && (ts.tv_sec || ts.tv_nsec)) {
+        uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (t <= *at && *at - t < 20000000ull) { avail = (snd_pcm_sframes_t)av; *at = t; }
+    }
+    leave(d);
+    if (avail < 0 || (snd_pcm_uframes_t)avail > a[d].buffer) return -1;   /* -EPIPE: underrun */
+    return (int64_t)(a[d].buffer - (snd_pcm_uframes_t)avail);
 }
 
-static void fill(ring_t *r, uint32_t frames)
+static void fill(int d, ring_t *r, uint32_t frames)
 {
-    snd_pcm_t *h = enter();
+    snd_pcm_t *h = enter(d);
     if (!h) return;
     while (frames) {
         const snd_pcm_channel_area_t *ar;
         snd_pcm_uframes_t off, n = frames;
         if (snd_pcm_mmap_begin(h, &ar, &off, &n) < 0 || !n) break;
-        ring_take(r, (uint8_t *)ar[0].addr + ar[0].first / 8 + off * ar[0].step / 8, (uint32_t)n);
+        ring_take_dac(r, d, (uint8_t *)ar[0].addr + ar[0].first / 8 + off * ar[0].step / 8, (uint32_t)n);
         if (snd_pcm_mmap_commit(h, off, n) != (snd_pcm_sframes_t)n) break;
         frames -= (uint32_t)n;
     }
-    leave();
+    leave(d);
 }
 
-static void start(void)
+static void start(int d)
 {
-    snd_pcm_t *h = enter();
-    if (h) { snd_pcm_start(h); leave(); }
+    snd_pcm_t *h = enter(d);
+    if (h) { snd_pcm_start(h); leave(d); }
 }
 
-static void stop(void)
+static void stop(int d)
 {
-    snd_pcm_t *h = enter();
-    if (h) { snd_pcm_drop(h); snd_pcm_prepare(h); leave(); }
+    snd_pcm_t *h = enter(d);
+    if (h) { snd_pcm_drop(h); snd_pcm_prepare(h); leave(d); }
 }
 
 int alsa_outputs(rx_output *o, int max)

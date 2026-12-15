@@ -131,7 +131,7 @@ def sender_status():
         "cycle_us": 500, "cycle_setting_us": 500, "buffer_ms": 50,
         "player": {"state": "playing", "track": "03 - Blue in Green.flac", "index": 3, "count": 9, "format": "S24_3",
                    "rate": 96000, "position_s": round(61.2 + t, 1), "duration_s": 337.0, "bit_perfect": True},
-        "rx_outputs": [{"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "current": True},
+        "rx_outputs": [{"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "current": True, "leader": True},
                        {"id": "hw:CARD=Headphones,DEV=0", "name": "bcm2835 Headphones", "current": False}],
         "wire_format": "S24_3LE" if ok else "", "max_packet": 1500, "packets_per_cycle": 1, "generation": 37032,
         "ppm": round(12.6 + math.sin(t / 5), 2), "level_ms": round(50 + 2 * math.sin(t / 3), 2),
@@ -163,7 +163,7 @@ def handle(cmd):
             return receiver_status()
         if cmd == "outputs":   # the DAC picker (o)
             return {"ok": True, "current": "hw:CARD=DAC,DEV=0", "dac": "USB Audio DAC", "outputs": [
-                {"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "card": 2, "current": True},
+                {"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "card": 2, "current": True, "in_use": True, "leader": True},
                 {"id": "hw:CARD=Headphones,DEV=0", "name": "bcm2835 Headphones", "card": 0, "current": False},
                 {"id": "hw:CARD=vc4hdmi0,DEV=0", "name": "vc4-hdmi-0", "card": 1, "current": False}]}
         if cmd.startswith("buffer "):

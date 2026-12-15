@@ -14,5 +14,6 @@ $CC common/eta_proto.c common/eta_format.c tests/test_format.c -o "$OUT/test_for
 $CC common/eta_proto.c common/eta_format.c common/eta_testsignal.c tests/test_testsignal.c -o "$OUT/test_testsignal"
 $CC common/eta_conf.c tests/test_conf.c -o "$OUT/test_conf"
 $CC -D_GNU_SOURCE common/eta_proto.c linux/eta-rx/peers.c tests/test_rx_peers.c -o "$OUT/test_rx_peers"
+$CC -D_GNU_SOURCE common/eta_proto.c common/eta_format.c linux/eta-rx/ring.c tests/test_ring.c -o "$OUT/test_ring"
 ${CC%% *} -std=c11 -Wall -Wextra -Werror -I common -fsanitize=thread -g -O1 common/eta_histo.c tests/test_histo.c -o "$OUT/test_histo" -lpthread
-for t in proto timeline clock sync format testsignal histo conf rx_peers; do echo "== $t"; "$OUT/test_$t"; done
+for t in proto timeline clock sync format testsignal histo conf rx_peers ring; do echo "== $t"; "$OUT/test_$t"; done

@@ -101,6 +101,15 @@ const CYCLES: [(u32, &str); 6] = [
 struct Outputs {
     items: Vec<Value>,
     sel: usize,
+    ticked: Vec<String>, // the DACs to play, in order: the first leads (revision 1.10)
+}
+
+/// The DACs in use now, leader first: `in_use`/`current` rows, the `leader` row moved to the front.
+fn in_use(items: &[Value]) -> Vec<String> {
+    let flag = |i: &Value, k: &str| i.get(k).and_then(Value::as_bool) == Some(true);
+    let mut v: Vec<&Value> = items.iter().filter(|i| flag(i, "in_use") || flag(i, "current")).collect();
+    v.sort_by_key(|i| !flag(i, "leader"));
+    v.iter().map(|i| sget(i, "id")).collect()
 }
 
 /// The pairing popup (both roles): `peers` refreshed about once a second.
@@ -194,14 +203,16 @@ impl App {
                 return;
             }
             let sel = items.iter().position(|i| i.get("current").and_then(Value::as_bool) == Some(true)).unwrap_or(0);
-            self.outputs = Some(Outputs { items, sel });
+            let ticked = in_use(&items);
+            self.outputs = Some(Outputs { items, sel, ticked });
             return;
         }
         match command(&self.socket, "outputs") {
             Ok(v) => {
                 let items = v.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
                 let sel = items.iter().position(|i| i.get("current").and_then(Value::as_bool) == Some(true)).unwrap_or(0);
-                self.outputs = Some(Outputs { items, sel });
+                let ticked = in_use(&items);
+                self.outputs = Some(Outputs { items, sel, ticked });
             }
             Err(e) => self.msg = Some((format!("outputs: {e}"), true)),
         }
@@ -376,12 +387,25 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') => self.outputs = None,
                 KeyCode::Up | KeyCode::Char('k') => o.sel = o.sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => o.sel = (o.sel + 1).min(o.items.len().saturating_sub(1)),
+                KeyCode::Char(' ') => {   // tick or untick; the first ticked leads
+                    if let Some(id) = o.items.get(o.sel).map(|it| sget(it, "id")) {
+                        if let Some(k) = o.ticked.iter().position(|t| *t == id) {
+                            o.ticked.remove(k);
+                        } else if o.ticked.len() < 4 {
+                            o.ticked.push(id);
+                        }
+                    }
+                }
                 KeyCode::Enter => {
-                    if let Some(it) = o.items.get(o.sel) {
-                        let (id, name) = (sget(it, "id"), sget(it, "name"));
+                    let mut ids = o.ticked.clone();
+                    if ids.is_empty() {   // nothing ticked: the selected row alone
+                        ids.extend(o.items.get(o.sel).map(|it| sget(it, "id")));
+                    }
+                    if !ids.is_empty() {
                         self.outputs = None;
-                        let cmd = if self.sender() { format!("rx output {id}") } else { format!("output {id}") };   // the Mac asks the receiver
-                        self.run(&cmd, &format!("output: {name}"));
+                        let ids = ids.join(" ");
+                        let cmd = if self.sender() { format!("rx output {ids}") } else { format!("output {ids}") };   // the Mac asks the receiver
+                        self.run(&cmd, &format!("output: {ids}"));
                     }
                 }
                 _ => {}
@@ -961,20 +985,24 @@ fn draw_outputs(f: &mut Frame, o: &Outputs) {
     }
     for (i, it) in o.items.iter().enumerate() {
         let sel = i == o.sel;
-        let current = it.get("current").and_then(Value::as_bool) == Some(true);
+        let id = sget(it, "id");
+        let tick = o.ticked.iter().position(|t| *t == id);
+        let current = it.get("current").and_then(Value::as_bool) == Some(true) || it.get("in_use").and_then(Value::as_bool) == Some(true);
+        let leader = it.get("leader").and_then(Value::as_bool) == Some(true);
         let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        let note = match (current, leader) { (true, true) => "  (in use, leads)", (true, false) => "  (in use)", _ => "" };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} ", if sel { "▶" } else { "·" }, if current { "●" } else { "○" }), base),   // not a space: wrapping trims those
+            Span::styled(format!("{} {} ", if sel { "▶" } else { "·" }, match tick { Some(0) => "[L]".into(), Some(k) => format!("[{}]", k + 1), None => "[·]".into() }), base),   // not a space: wrapping trims those
             Span::styled(format!("{:<28} ", sget(it, "name")), base),
-            Span::styled(sget(it, "id"), if sel { base } else { Style::default().fg(Color::DarkGray) }),
-            Span::styled(if current { "  (in use)" } else { "" }, if sel { base } else { Style::default().fg(Color::Green) }),
+            Span::styled(id, if sel { base } else { Style::default().fg(Color::DarkGray) }),
+            Span::styled(note, if sel { base } else { Style::default().fg(Color::Green) }),
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("↑↓ move   Enter switch (stops any stream; the sender re-opens)   Esc close",
+    lines.push(Line::from(Span::styled("↑↓ move   Space tick (≤ 4, first leads)   Enter play on them (stops the stream)   Esc close",
                                        Style::default().fg(Color::DarkGray))));
     let h = lines.len() as u16 + 2;
-    popup(f, 84, h, "Output (DAC)", lines);
+    popup(f, 96, h, "Output (DACs)", lines);
 }
 
 fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {

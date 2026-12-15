@@ -149,14 +149,28 @@ int main(int argc, char **argv)
     if (!rx.busy && strcmp(conf[K_MODE].value, "sleep")) { fprintf(stderr, "eta-rx: mode must be busy or sleep\n"); return 1; }
     int cpu = atoi(conf[K_POLL_CPU].value);
     if (rx.busy && !busy_checks(cpu)) return 1;
-    rx.sim_ppm = strtod(conf[K_SIM_PPM].value, NULL);
+    int nsim = 0;   /* one simulated DAC per sim_ppm value (revision 1.10) */
+    for (char *q = conf[K_SIM_PPM].value, *e; nsim < RX_MAX_DACS; q = e) {
+        rx.sim_ppm[nsim] = strtod(q, &e);
+        if (e == q) break;
+        nsim++;
+    }
     long dl = strtol(conf[K_DACLAT].value, NULL, 10);
     if (dl < -100000 || dl > 100000) {
         fprintf(stderr, "eta-rx: dac_latency_us must be -100000..100000\n");
         return 1;
     }
     rx.dac_latency_ns = (int32_t)dl * 1000;
-    rx.alsa_device = rx.alsa_config = conf[K_ALSA].value;
+    for (int d = 0; d < RX_MAX_DACS; d++) rx.lat_ns[d] = rx.dac_latency_ns;   /* `latency` overrides (helper.c) */
+    if ((rx.ndev = rx_parse_devs(conf[K_ALSA].value, rx.dev, RX_MAX_DACS)) < 1) {
+        fprintf(stderr, "eta-rx: alsa_device: 1 to %d device ids, space-separated (the first leads)\n", RX_MAX_DACS);
+        return 1;
+    }
+    snprintf(rx.alsa_config, sizeof rx.alsa_config, "%s", rx.dev[0]);
+    if (no_alsa) {
+        rx.ndev = nsim ? nsim : 1;
+        for (int d = 0; d < rx.ndev; d++) snprintf(rx.dev[d], sizeof rx.dev[d], "sim%d", d + 1);
+    }
     rx.dac_label = conf[K_LABEL].value;
     rx.ifname = conf[K_IFACE].value;
     rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;

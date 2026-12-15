@@ -51,7 +51,7 @@ void status_serve(int (*handle)(const char *cmd, char *out, size_t cap))
         struct timeval tv = { 0, 100000 };   /* a slow client can't stall the helper for long */
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        char cmd[128] = { 0 }, out[4096];
+        char cmd[320] = { 0 }, out[8192];
         size_t n = 0;
         ssize_t r;
         while (n < sizeof cmd - 1 && !memchr(cmd, '\n', n) && (r = read(fd, cmd + n, sizeof cmd - 1 - n)) > 0) n += (size_t)r;
@@ -72,7 +72,7 @@ int status_query(const char *path, const char *cmd)
         fprintf(stderr, "eta-rx: can't reach %s: %s (is eta-rx running?)\n", path, strerror(errno));
         return 1;
     }
-    char buf[4096];
+    char buf[8192];
     ssize_t r;
     if (write(fd, cmd, strlen(cmd)) < 0 || write(fd, "\n", 1) < 0) { perror("status"); return 1; }
     while ((r = read(fd, buf, sizeof buf)) > 0) fwrite(buf, 1, (size_t)r, stdout);

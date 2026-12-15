@@ -1,6 +1,7 @@
 /* Design item 23: --no-alsa. SPDX-License-Identifier: MIT
- * A pretend DAC that behaves like ALSA: frames written queue up and are
- * "played" at nominal rate x (1 + sim_ppm/1e6) on CLOCK_MONOTONIC_RAW. */
+ * Pretend DACs that behave like ALSA: frames written queue up and are
+ * "played" at nominal rate x (1 + sim_ppm/1e6) on CLOCK_MONOTONIC_RAW.
+ * One per sim_ppm value (revision 1.10: several DACs on one receiver). */
 #include "rx.h"
 #include <time.h>
 
@@ -11,8 +12,8 @@ static struct {
     uint32_t rate;
     uint64_t written, played_base, t0;
     bool running;
-    uint8_t scratch[(RX_MAX_RATE / 1000 * ETA_ALSA_FILL_MS + 1024) * RX_MAX_BPF];
-} sim;
+} sim[RX_MAX_DACS];
+static uint8_t scratch[(RX_MAX_RATE / 1000 * ETA_ALSA_FILL_MS + 1024) * RX_MAX_BPF];   /* poll thread only */
 
 static uint64_t raw_ns(void)
 {
@@ -34,48 +35,48 @@ static void caps(eta_caps *c)
         c->e[c->n++] = (eta_cap_entry){ ETA_FMT_DSD_U32_BE, dsd_rates[i] };
 }
 
-static int open_(eta_format f, uint32_t rate) { (void)f; sim.rate = rate; return 0; }
+static int open_(int d, eta_format f, uint32_t rate) { (void)f; sim[d].rate = rate; return 0; }
 
-static void reset(void) { sim.written = sim.played_base = 0; sim.running = false; }
+static void reset(int d) { sim[d].written = sim[d].played_base = 0; sim[d].running = false; }
 
-static uint64_t played(void)
+/* Frames played (fractional) at CLOCK_MONOTONIC_RAW raw. */
+static double played_at(int d, uint64_t raw)
 {
-    if (!sim.running) return sim.played_base;
-    double d = (double)(raw_ns() - sim.t0) * 1e-9 * sim.rate * (1.0 + rx.sim_ppm / 1e6);
-    return sim.played_base + (uint64_t)d;
+    if (!sim[d].running) return (double)sim[d].played_base;
+    return (double)sim[d].played_base + (double)(raw - sim[d].t0) * 1e-9 * sim[d].rate * (1.0 + rx.sim_ppm[d] / 1e6);
 }
 
-double sim_played(uint64_t *raw, uint64_t *written)
+double sim_played(int d, uint64_t *raw, uint64_t *written)
 {
     *raw = raw_ns();
-    *written = sim.written;
-    if (!sim.running) return (double)sim.played_base;
-    return (double)sim.played_base + (double)(*raw - sim.t0) * 1e-9 * sim.rate * (1.0 + rx.sim_ppm / 1e6);
+    *written = sim[d].written;
+    return played_at(d, *raw);
 }
 
-static int64_t delay(void)
+static int64_t delay(int d, uint64_t *at)
 {
-    uint64_t p = played();
-    if (p > sim.written) {   /* ran dry: an underrun, as ALSA would report */
-        sim.played_base = sim.written;
-        sim.running = false;
+    uint64_t p = (uint64_t)played_at(d, raw_ns());
+    if (at) *at = rx_mono();
+    if (p > sim[d].written) {   /* ran dry: an underrun, as ALSA would report */
+        sim[d].played_base = sim[d].written;
+        sim[d].running = false;
         return -1;
     }
-    return (int64_t)(sim.written - p);
+    return (int64_t)(sim[d].written - p);
 }
 
-static void fill(ring_t *r, uint32_t frames)
+static void fill(int d, ring_t *r, uint32_t frames)
 {
     while (frames) {
-        uint32_t n = frames < sizeof sim.scratch / RX_MAX_BPF ? frames : (uint32_t)(sizeof sim.scratch / RX_MAX_BPF);
-        ring_take(r, sim.scratch, n);
-        sim.written += n;
+        uint32_t n = frames < sizeof scratch / RX_MAX_BPF ? frames : (uint32_t)(sizeof scratch / RX_MAX_BPF);
+        ring_take_dac(r, d, scratch, n);
+        sim[d].written += n;
         frames -= n;
     }
 }
 
-static void start(void) { sim.t0 = raw_ns(); sim.running = true; }
-static void stop(void) { sim.played_base = played(); sim.running = false; }
+static void start(int d) { sim[d].t0 = raw_ns(); sim[d].running = true; }
+static void stop(int d) { sim[d].played_base = (uint64_t)played_at(d, raw_ns()); sim[d].running = false; }
 
-static void close_(void) {}
+static void close_(int d) { (void)d; }
 const sink_ops sim_sink = { "simulated", caps, open_, reset, delay, fill, start, stop, close_ };

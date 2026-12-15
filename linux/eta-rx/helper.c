@@ -27,7 +27,10 @@ static struct {
     rx_peers pt;                    /* every paired sender (peers.c) */
     uint8_t devid[ETA_DEVID_LEN];   /* ours (SPEC 11.1) */
     char peer_path[512];
-    char output_path[512], output[48];   /* the chosen DAC, saved across restarts (overrides alsa_device) */
+    char output_path[512];               /* the chosen DACs, saved across restarts (overrides alsa_device) */
+    char latency_path[512];              /* revision 1.10: `latency <id> <us>` choices, one "id us" line each */
+    struct { char id[64]; int32_t us; } lat[16];
+    int nlat;
     char buffer_path[512];               /* the buffer level chosen with `buffer`, saved across restarts */
     const char *name;
     eta_caps caps;
@@ -140,13 +143,41 @@ static rx_snap get_snap(void)
 
 /* ---- sends ---- */
 
-/* The configured device names this output: exactly, by card number, or by card name without DEV. */
-static bool output_current(const rx_output *o)
+/* Which DAC in use names this output (0 = the leader), or -1: exactly, by card number, or by card name without DEV. */
+static int output_index(const rx_output *o)
 {
     char card[16];
     snprintf(card, sizeof card, "hw:%d", o->card);
-    size_t l = strlen(rx.alsa_device);
-    return !strcmp(rx.alsa_device, o->id) || !strcmp(rx.alsa_device, card) || (!strncmp(o->id, rx.alsa_device, l) && o->id[l] == ',');
+    for (int d = 0; d < rx.ndev; d++) {
+        size_t l = strlen(rx.dev[d]);
+        if (!strcmp(rx.dev[d], o->id) || !strcmp(rx.dev[d], card) || (!strncmp(o->id, rx.dev[d], l) && o->id[l] == ',')) return d;
+    }
+    return -1;
+}
+
+int rx_parse_devs(const char *s, char dev[][64], int max)
+{
+    int n = 0;
+    for (;;) {
+        s += strspn(s, " \t");
+        size_t l = strcspn(s, " \t");
+        if (!l) return n;
+        if (n == max || l >= 64) return -1;
+        memcpy(dev[n], s, l);
+        dev[n++][l] = 0;
+        s += l;
+    }
+}
+
+/* Each DAC's latency: its own from `latency`, else config dac_latency_us. */
+static void apply_latencies(void)
+{
+    for (int d = 0; d < RX_MAX_DACS; d++) {
+        int32_t ns = rx.dac_latency_ns;
+        for (int i = 0; d < rx.ndev && i < h.nlat; i++)
+            if (!strcmp(h.lat[i].id, rx.dev[d])) ns = h.lat[i].us * 1000;
+        atomic_store(&rx.lat_ns[d], ns);
+    }
 }
 
 static void send_caps(const rx_addr *dst)
@@ -177,7 +208,8 @@ static void send_caps(const rx_addr *dst)
             size_t il = strlen(o[i].id), nl = strlen(o[i].name);
             if (il > 64) continue;
             if (nl > 40) nl = 40;
-            e[0] = output_current(&o[i]);
+            int d = output_index(&o[i]);
+            e[0] = d < 0 ? 0 : d ? 1 : 3;   /* bit 0: in use; bit 1 (revision 1.10): the leader DAC */
             e[1] = (uint8_t)il;
             memcpy(e + 2, o[i].id, il);
             e[2 + il] = (uint8_t)nl;
@@ -376,8 +408,19 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
         send_error(src, ETA_ERR_BAD_PACKET_SIZE, "max_packet, packets_per_cycle or cycle");
         return;
     }
-    int e = rx.sink->open(f, rate);
+    int e = rx.sink->open(0, f, rate);
     if (e) { send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format"); return; }
+    uint8_t dacs = 1;   /* revision 1.10: the follower DACs that take this format too; the others sit this stream out */
+    for (int d = 1; d < rx.ndev; d++) {
+        if (rx.sink->open(d, f, rate) == 0) dacs |= (uint8_t)(1u << d);
+        else {
+            rx.sink->close(d);
+            fprintf(stderr, "eta-rx: %s can't play format 0x%02x at %u Hz: the leader DAC plays alone\n", rx.dev[d], f, rate);
+        }
+    }
+    pthread_mutex_lock(&rx.cfg_mu);
+    rx.cfg.dacs = dacs;
+    pthread_mutex_unlock(&rx.cfg_mu);
     h.s_max_packet = mp;
     h.s_ppc = ppc;
     h.s_cycle_us = cyc;
@@ -390,7 +433,7 @@ ok:
     send_to(src);
 }
 
-static const char *apply_output(const char *id);
+static const char *apply_output(char ids[][64], int n);
 static const char *apply_buffer(long ms);
 
 /* Revision 1.8 SET PAIR_ID: a paired sender lets in a sender heard lately, by its DEVICE_ID. */
@@ -489,11 +532,18 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         if (pi < 0 || !rx.remote_control) break;
         const char *err = NULL;
         if (t.v[ETA_TAG_BUFFER_MS] && t.n[ETA_TAG_BUFFER_MS] == 2) err = apply_buffer(eta_get16(t.v[ETA_TAG_BUFFER_MS]));
-        if (!err && t.v[ETA_TAG_OUTPUT_ID] && t.n[ETA_TAG_OUTPUT_ID] && t.n[ETA_TAG_OUTPUT_ID] < 64) {
-            char id[64];
-            memcpy(id, t.v[ETA_TAG_OUTPUT_ID], t.n[ETA_TAG_OUTPUT_ID]);
-            id[t.n[ETA_TAG_OUTPUT_ID]] = 0;
-            err = apply_output(id);
+        if (!err && t.v[ETA_TAG_OUTPUT_ID]) {   /* revision 1.10: up to 4, in order; the first leads */
+            char ids[RX_MAX_DACS][64];
+            int n = 0;
+            size_t off = ETA_CTRL_HDR;
+            uint8_t tag, vl;
+            const uint8_t *v;
+            while (!err && eta_ctrl_next_tlv(b, len, &off, &tag, &v, &vl) > 0) {
+                if (tag != ETA_TAG_OUTPUT_ID) continue;
+                if (!vl || vl >= 64 || n == RX_MAX_DACS) err = "at most 4 outputs, ids under 64 bytes";
+                else { memcpy(ids[n], v, vl); ids[n++][vl] = 0; }
+            }
+            if (!err) err = apply_output(ids, n);
         }
         bool paired_one = false;
         if (!err && t.v[ETA_TAG_PAIR_ID] && t.n[ETA_TAG_PAIR_ID] == ETA_DEVID_LEN) {   /* revision 1.8 */
@@ -619,7 +669,26 @@ static int build_status(char *o, size_t cap)
     P("]");
     P(",\"dac\":{\"name\":");
     if (rx.dac_name[0]) S(rx.dac_name); else P("null");
-    P(",\"output\":\"%s\"},\"stream\":", rx.sink == &sim_sink ? "simulated" : "alsa");
+    P(",\"output\":\"%s\"},\"dacs\":[", rx.sink == &sim_sink ? "simulated" : "alsa");
+    for (int d = 0; d < rx.ndev; d++) {   /* revision 1.10: every DAC in use, the leader first */
+        bool on = h.st == STREAMING && s.cfg_seq == c.seq && c.dacs >> d & 1;
+        P("%s{\"id\":", d ? "," : "");
+        S(rx.dev[d]);
+        P(",\"leader\":%s,\"state\":\"%s\",\"latency_us\":%d", d ? "false" : "true",
+          h.st != STREAMING ? "idle" : !on ? "format not shared: the leader plays alone" : s.dac[d].running ? "playing" : "starting",
+          (int)(atomic_load(&rx.lat_ns[d]) / 1000));
+        if (d) {
+            P(",\"error_ns\":");
+            if (on && s.dac[d].have_err) P("%d", (int)s.dac[d].err_ns); else P("null");
+            P(",\"slips\":%u,\"underruns\":%u,\"restarts\":%u", s.dac[d].slips, s.dac[d].underruns, s.dac[d].restarts);
+        }
+        if (rx.sink == &sim_sink && on && s.dac[d].running) {
+            P(",\"sim_play\":{\"raw_ns\":%llu,\"pos\":%.3f,\"signal\":", (unsigned long long)s.dac[d].sim_raw_ns, s.dac[d].sim_pos);
+            if (rx.verify && s.verify.synced) P("%.3f}", s.dac[d].sim_pos - (double)s.verify.sig_pos0 + (double)s.verify.ts.start); else P("null}");
+        }
+        P("}");
+    }
+    P("],\"stream\":");
     if (h.st == STREAMING && s.cfg_seq == c.seq) {
         int64_t buffered = s.delay + (s.ring_level > 0 ? s.ring_level : 0);
         P("{\"generation\":%u,\"format\":\"%s\",\"rate\":%u,\"max_packet\":%u,\"packets_per_cycle\":%u,\"cycle_us\":%u,"
@@ -719,54 +788,76 @@ static int build_outputs(char *o, size_t cap)
     rx_output out[16];
     int k = alsa_outputs(out, 16);
     P("{\"ok\":true,\"current\":");
-    S(rx.alsa_device);
-    P(",\"dac\":");
+    S(rx.dev[0]);
+    P(",\"in_use\":[");   /* revision 1.10: every DAC in use, the leader first */
+    for (int d = 0; d < rx.ndev; d++) {
+        P("%s", d ? "," : "");
+        S(rx.dev[d]);
+    }
+    P("],\"dac\":");
     if (rx.dac_name[0]) S(rx.dac_name); else P("null");
     P(",\"outputs\":[");
     for (int i = 0; i < k; i++) {
-        bool cur = output_current(&out[i]);
+        int d = output_index(&out[i]);
         P("%s{\"id\":", i ? "," : "");
         S(out[i].id);
         P(",\"name\":");
         S(out[i].name);
-        P(",\"card\":%d,\"current\":%s}", out[i].card, cur ? "true" : "false");
+        P(",\"card\":%d,\"current\":%s,\"leader\":%s,\"latency_us\":%d}", out[i].card, d >= 0 ? "true" : "false", d == 0 ? "true" : "false",
+          (int)(d >= 0 ? atomic_load(&rx.lat_ns[d]) / 1000 : rx.dac_latency_ns / 1000));
     }
     P("]}\n");
     return (int)n;
 }
 
-/* Switch DACs: stop the stream, release the old device, probe the new one,
+/* Switch DACs: stop the stream, release the old devices, probe the new leader,
  * tell the sender its new formats (SPEC 7.3: CAPS whenever formats change).
- * From the status socket (`output <id>`) or a sender's SET (SPEC 7.4). NULL, or why not. */
-static const char *apply_output(const char *id)
+ * From the status socket (`output <id> ...`) or a sender's SET (SPEC 7.4). Revision 1.10:
+ * up to 4 ids, the first leads. NULL, or why not. */
+static const char *apply_output(char ids[][64], int n)
 {
     rx_output out[16];
-    int k = alsa_outputs(out, 16), i = 0;
-    while (i < k && strcmp(out[i].id, id)) i++;
-    if (i == k) return "unknown output (see outputs)";
+    int k = alsa_outputs(out, 16);
+    if (n < 1 || n > RX_MAX_DACS) return "1 to 4 outputs";
+    for (int j = 0; j < n; j++) {
+        int i = 0;
+        while (i < k && strcmp(out[i].id, ids[j])) i++;
+        if (i == k) return "unknown output (see outputs)";
+        for (int m = 0; m < j; m++) if (!strcmp(ids[m], ids[j])) return "an output is listed twice";
+    }
     stop_stream();
     for (int w = 0; w < 100 && get_snap().cfg_seq != get_cfg().seq; w++) {   /* let the polling thread let go first */
         struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);
     }
     if (h.st == STREAMING) go(IDLE);
-    rx.sink->close();
-    snprintf(h.output, sizeof h.output, "%s", id);
-    rx.alsa_device = h.output;
-    if (eta_state_save(h.output_path, h.output, strlen(h.output))) fprintf(stderr, "eta-rx: could not save the output choice\n");
+    for (int d = 0; d < RX_MAX_DACS; d++) rx.sink->close(d);
+    char line[RX_MAX_DACS * 64] = "";
+    for (int j = 0; j < n; j++) {
+        snprintf(rx.dev[j], sizeof rx.dev[j], "%s", ids[j]);
+        if (j) strcat(line, " ");
+        strcat(line, ids[j]);
+    }
+    rx.ndev = n;
+    apply_latencies();
+    if (eta_state_save(h.output_path, line, strlen(line))) fprintf(stderr, "eta-rx: could not save the output choice\n");
     rx.sink->caps(&h.caps);
-    fprintf(stderr, "eta-rx: output %s: %s, %u formats\n", id, rx.dac_name[0] ? rx.dac_name : "(no DAC)", h.caps.n);
+    fprintf(stderr, "eta-rx: output %s: %s, %u formats\n", line, rx.dac_name[0] ? rx.dac_name : "(no DAC)", h.caps.n);
     if (h.paired) {
         go(h.caps.n ? IDLE : NO_DAC);
         caps_to_all();
     }
-    if (!h.caps.n) fprintf(stderr, "eta-rx: %s is busy or offers no usable format (retrying every second)\n", id);
+    if (!h.caps.n) fprintf(stderr, "eta-rx: %s is busy or offers no usable format (retrying every second)\n", ids[0]);
     return NULL;
 }
 
-static int switch_output(const char *id, char *o, size_t cap)
+static int switch_output(const char *arg, char *o, size_t cap)
 {
-    const char *err = apply_output(id);
+    char ids[RX_MAX_DACS][64];
+    int n = rx_parse_devs(arg, ids, RX_MAX_DACS);
+    if (n < 1) return ok_reply(o, cap, "1 to 4 outputs, space-separated");
+    if (rx.sink != &alsa_sink) return ok_reply(o, cap, "simulated DACs (--no-alsa): set sim_ppm instead");
+    const char *err = apply_output(ids, n);
     return ok_reply(o, cap, err ? err : h.caps.n ? NULL : "switched; the device is busy or offers no usable format (retrying every second)");
 }
 
@@ -793,8 +884,52 @@ static int set_buffer(const char *arg, char *o, size_t cap)
     return ok_reply(o, cap, end == arg || *end ? "buffer must be 10..500 ms" : apply_buffer(ms));
 }
 
+/* Revision 1.10: `latency <id> <us>`, one DAC's latency past its driver (overriding dac_latency_us).
+ * Saved. A follower DAC plays its latency difference to the leader early; the leader's goes into group sync. */
+static int set_latency(const char *arg, char *o, size_t cap)
+{
+    char id[64], *end;
+    size_t l = strcspn(arg, " ");
+    if (!l || l >= sizeof id || !arg[l]) return ok_reply(o, cap, "usage: latency <id> <us>");
+    long us = strtol(arg + l + 1, &end, 10);
+    if (end == arg + l + 1 || *end || us < -100000 || us > 100000) return ok_reply(o, cap, "latency must be -100000..100000 us");
+    memcpy(id, arg, l);
+    id[l] = 0;
+    int i = 0;
+    while (i < h.nlat && strcmp(h.lat[i].id, id)) i++;
+    if (i == h.nlat) {
+        if (h.nlat == 16) return ok_reply(o, cap, "at most 16 latencies kept");
+        h.nlat++;
+    }
+    snprintf(h.lat[i].id, sizeof h.lat[i].id, "%s", id);
+    h.lat[i].us = (int32_t)us;
+    char b[16 * 80];
+    size_t n = 0;
+    for (int j = 0; j < h.nlat; j++) n += (size_t)snprintf(b + n, sizeof b - n, "%s %d\n", h.lat[j].id, (int)h.lat[j].us);
+    if (eta_state_save(h.latency_path, b, n)) return ok_reply(o, cap, "could not save the latency");
+    apply_latencies();
+    fprintf(stderr, "eta-rx: %s latency %ld us\n", id, us);
+    return ok_reply(o, cap, NULL);
+}
+
+static void load_latencies(void)
+{
+    char b[16 * 80 + 1];
+    ssize_t n = eta_state_load(h.latency_path, b, sizeof b - 1);
+    if (n <= 0) return;
+    b[n] = 0;
+    for (char *line = strtok(b, "\n"); line && h.nlat < 16; line = strtok(NULL, "\n")) {
+        char *sp = strchr(line, ' ');
+        if (!sp || sp == line || sp - line >= 64) continue;
+        *sp = 0;
+        snprintf(h.lat[h.nlat].id, sizeof h.lat[h.nlat].id, "%s", line);
+        h.lat[h.nlat++].us = (int32_t)strtol(sp + 1, NULL, 10);
+    }
+}
+
 static int handle_cmd(const char *cmd, char *o, size_t cap)
 {
+    if (!strncmp(cmd, "latency ", 8)) return set_latency(cmd + 8, o, cap);
     if (!strncmp(cmd, "buffer ", 7)) return set_buffer(cmd + 7, o, cap);
     if (!strcmp(cmd, "outputs")) return build_outputs(o, cap);
     if (!strncmp(cmd, "output ", 7)) return switch_output(cmd + 7, o, cap);
@@ -884,6 +1019,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
     if (getrandom(&h.epoch, sizeof h.epoch, 0) != sizeof h.epoch) h.epoch = (uint16_t)h.start_ns;
     snprintf(h.peer_path, sizeof h.peer_path, "%s/peer", state_dir);
     snprintf(h.output_path, sizeof h.output_path, "%s/output", state_dir);
+    snprintf(h.latency_path, sizeof h.latency_path, "%s/latency", state_dir);
     snprintf(h.buffer_path, sizeof h.buffer_path, "%s/buffer_ms", state_dir);
     char bv[16];
     ssize_t bl = eta_state_load(h.buffer_path, bv, sizeof bv - 1);
@@ -892,11 +1028,18 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
         long ms = strtol(bv, NULL, 10);
         if (ms >= ETA_BUFFER_MIN_MS && ms <= ETA_BUFFER_MAX_MS) atomic_store(&rx.buffer_ms, (uint32_t)ms);
     }
-    ssize_t ol = eta_state_load(h.output_path, h.output, sizeof h.output - 1);
-    if (ol > 0 && rx.sink == &alsa_sink) {   /* a DAC chosen with `output` wins over the config file */
-        h.output[ol] = 0;
-        rx.alsa_device = h.output;
+    char ob[RX_MAX_DACS * 64 + 1], od[RX_MAX_DACS][64];
+    ssize_t ol = eta_state_load(h.output_path, ob, sizeof ob - 1);
+    if (ol > 0 && rx.sink == &alsa_sink) {   /* DACs chosen with `output` win over the config file */
+        ob[ol] = 0;
+        int n = rx_parse_devs(ob, od, RX_MAX_DACS);
+        if (n > 0) {
+            memcpy(rx.dev, od, sizeof od);
+            rx.ndev = n;
+        }
     }
+    load_latencies();
+    apply_latencies();
     char idpath[512], hex[2 * ETA_DEVID_LEN + 1];
     snprintf(idpath, sizeof idpath, "%s/device_id", state_dir);
     int ir = eta_device_id(idpath, h.devid);   /* on failure the ID is still random, just not kept */
