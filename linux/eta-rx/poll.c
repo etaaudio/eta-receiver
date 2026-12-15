@@ -27,10 +27,16 @@ static struct {
     struct {
         bool running;
         eta_sync sync;
-        uint32_t underruns, restarts;
+        uint32_t underruns, restarts, drops, repeats;
         double adj_ns;      /* learned at each restart: how late it lands after start (a USB DAC's start delay) */
     } f[RX_MAX_DACS];
 } p;
+
+/* Local follower DACs: measured on wft-rx (Questyle M18i Max + Schiit Eitr 2 at 44.1 kHz) the
+ * 0.5 s group filter passed +-12 us of timestamp noise and hunted (drops ~ repeats, 2.5/s) for
+ * ~4 ppm of real drift. */
+#define RX_DAC_TAU_NS  4000000000ull
+#define RX_DAC_BAND_NS 20000
 
 static void stop_follower(int d);
 
@@ -49,8 +55,10 @@ static void apply_cfg(void)
         p.running = false;
         for (int d = 1; d < RX_MAX_DACS; d++) {
             p.f[d].running = false;
-            p.f[d].underruns = p.f[d].restarts = 0;
+            p.f[d].underruns = p.f[d].restarts = p.f[d].drops = p.f[d].repeats = 0;
             eta_sync_reset(&p.f[d].sync, c.rate);
+            p.f[d].sync.tau_ns = RX_DAC_TAU_NS;   /* two USB DACs' timestamps jitter more than a frame: hold steadier */
+            p.f[d].sync.band_ns = RX_DAC_BAND_NS;
         }
         memset(p.counters, 0, sizeof p.counters);
         p.missing_cycles = 0;
@@ -111,8 +119,8 @@ static void followers(double lead, uint64_t lead_ns)
         eta_sync_sample(&x->sync, rx.ring.base, (double)rx.ring.base - late, t);
         x->sync.step = ring_dop(&rx.ring) ? 2 : 1;
         int r = eta_sync_slip(&x->sync, 0, 0);
-        if (r == ETA_SLIP_DROP) ring_take_dac(&rx.ring, d, NULL, x->sync.step);
-        else if (r == ETA_SLIP_REPEAT) ring_seek(&rx.ring, d, rx.ring.cur[d] - x->sync.step);
+        if (r == ETA_SLIP_DROP) { ring_take_dac(&rx.ring, d, NULL, x->sync.step); x->drops++; }
+        else if (r == ETA_SLIP_REPEAT) { ring_seek(&rx.ring, d, rx.ring.cur[d] - x->sync.step); x->repeats++; }
         else if (r == ETA_SLIP_REALIGN) {   /* start that much further on next time, so a restart lands on target */
             x->adj_ns += x->sync.lag * 1e9 / p.cfg.rate;
             if (x->adj_ns > 50e6 || x->adj_ns < -50e6) x->adj_ns = 0;
@@ -283,6 +291,9 @@ static void publish(int64_t delay)
         s->dac[d].slips = x->sync.slips;
         s->dac[d].underruns = x->underruns;
         s->dac[d].restarts = x->restarts;
+        s->dac[d].drops = x->drops;
+        s->dac[d].repeats = x->repeats;
+        s->dac[d].drift_ppm = x->sync.have && x->sync.rate ? x->sync.drift * 1e15 / x->sync.rate : 0;   /* frames/ns -> ppm */
     }
     if (rx.sink == &sim_sink) {
         for (int d = 0; d < rx.ndev; d++) {

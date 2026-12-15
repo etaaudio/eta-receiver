@@ -680,7 +680,7 @@ static int build_status(char *o, size_t cap)
         if (d) {
             P(",\"error_ns\":");
             if (on && s.dac[d].have_err) P("%d", (int)s.dac[d].err_ns); else P("null");
-            P(",\"slips\":%u,\"underruns\":%u,\"restarts\":%u", s.dac[d].slips, s.dac[d].underruns, s.dac[d].restarts);
+            P(",\"slips\":%u,\"drops\":%u,\"repeats\":%u,\"drift_ppm\":%.1f,\"underruns\":%u,\"restarts\":%u", s.dac[d].slips, s.dac[d].drops, s.dac[d].repeats, s.dac[d].drift_ppm, s.dac[d].underruns, s.dac[d].restarts);
         }
         if (rx.sink == &sim_sink && on && s.dac[d].running) {
             P(",\"sim_play\":{\"raw_ns\":%llu,\"pos\":%.3f,\"signal\":", (unsigned long long)s.dac[d].sim_raw_ns, s.dac[d].sim_pos);

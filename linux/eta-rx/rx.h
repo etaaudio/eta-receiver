@@ -199,7 +199,8 @@ typedef struct {
     struct {               /* revision 1.10: each DAC; [0] is the leader (its lag is above) */
         bool running, have_err;
         int32_t err_ns;    /* a follower: how late it plays against the leader, latencies included */
-        uint32_t slips, underruns, restarts;
+        uint32_t slips, underruns, restarts, drops, repeats;
+        double drift_ppm;   /* the follower's clock against the leader's, > 0: it plays slower */
         uint64_t sim_raw_ns;
         double sim_pos;
     } dac[RX_MAX_DACS];
