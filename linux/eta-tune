@@ -44,17 +44,47 @@ if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 12 ]; }; then
     fi
 fi
 
-# 3-4. Network interrupts on irq_cpu, and irqbalance stopped so they stay there.
+# 3-4. The network card's and the DAC's interrupts on irq_cpu, irqbalance stopped so they stay
+#      there. Some can't be moved (Pi 4: USB sits behind the PCIe bridge, whose interrupts all
+#      share one parent): those only have to stay off poll_cpu.
 if command -v systemctl >/dev/null && systemctl is-active -q irqbalance 2>/dev/null; then
     step "stop irqbalance" systemctl stop irqbalance
 fi
-if [ -d "/sys/class/net/$IF/device/msi_irqs" ]; then
-    for irq in $(ls "/sys/class/net/$IF/device/msi_irqs"); do
-        step "irq $irq -> cpu $IRQ" sh -c "echo $IRQ > /proc/irq/$irq/smp_affinity_list"
-    done
-else
-    log "no MSI interrupts listed for $IF (e.g. Pi built-in Ethernet); leaving interrupt placement alone"
-fi
+S=${ETA_SYS:-}   # tests point this at a fake /proc and /sys
+move_irq() {     # move_irq <irq> <what>
+    if echo "$IRQ" 2>/dev/null > "$S/proc/irq/$1/smp_affinity_list"; then
+        log "ok: irq $1 ($2) -> cpu $IRQ"
+    elif awk -v i="$1:" -v c="$POLL" '$1 == i && $(c + 2) > 0 {f = 1} END {exit !f}' "$S/proc/interrupts"; then
+        log "WARNING: irq $1 ($2) can't be moved and has run on cpu $POLL, the polling core"
+    else
+        log "irq $1 ($2) can't be moved; it stays off cpu $POLL"
+    fi
+}
+irqs_of() {      # irqs_of <sysfs device dir>: its MSI interrupts, else its one legacy interrupt
+    if [ -d "$1/msi_irqs" ]; then ls "$1/msi_irqs"; elif [ -r "$1/irq" ]; then cat "$1/irq"; fi
+}
+nic=$(irqs_of "$S/sys/class/net/$IF/device")
+[ -n "$nic" ] && [ -d "$S/sys/class/net/$IF/device/msi_irqs" ] ||   # built-in Ethernet: by name
+    nic=$(awk -v n="$IF" '{d = $NF; sub(/-.*/, "", d)} d == n {sub(":", "", $1); print $1}' "$S/proc/interrupts")
+for irq in $nic; do move_irq "$irq" "$IF"; done
+[ -n "$nic" ] || log "no interrupts found for $IF; leaving them where they are"
+# The DAC: its sound card's device, then up to the first parent with interrupts (the USB
+# controller for a USB DAC; a HAT has none of its own to move).
+DAC=$(conf alsa_device "")
+card=$(echo "$DAC" | sed -n 's/.*CARD=\([^,]*\).*/\1/p; s/^[a-z]*hw:\([0-9][0-9]*\).*/\1/p')
+dev=""
+for c in "$S"/sys/class/sound/card*; do
+    [ -r "$c/id" ] || continue
+    { [ "$(cat "$c/id")" = "$card" ] || [ "${c##*/card}" = "$card" ]; } && dev=$(cd -P "$c/device" 2>/dev/null && pwd)
+done
+dac=""
+while [ -n "$dev" ] && [ "$dev" != "$S/sys/devices" ] && [ "$dev" != / ]; do
+    dac=$(irqs_of "$dev")
+    [ -n "$dac" ] && break
+    dev=${dev%/*}
+done
+for irq in $dac; do move_irq "$irq" "DAC $card, ${dev##*/}"; done
+[ -n "$card" ] && [ -z "$dac" ] && log "no interrupts found for DAC $card; leaving them where they are"
 
 # 5. Jumbo frames if the interface takes them.
 if ip link set "$IF" mtu 9000 2>/dev/null; then log "ok: $IF mtu 9000"; else log "$IF keeps mtu $(cat "/sys/class/net/$IF/mtu"): 9000 not supported"; fi
