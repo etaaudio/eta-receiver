@@ -607,7 +607,7 @@ check() {
                     if [ -n "$dac" ]; then ok "DAC open: $dac"; else warn "the DAC isn't open (in use by something else?)"; fi
                     m=$(echo "$out" | sed -n 's/.*"mode":"\([a-z]*\)".*/\1/p')
                     why=$(echo "$out" | sed -n 's/.*"realtime_reason":"\([^"]*\)".*/\1/p')
-                    case $out in *'"realtime":true'*) run=busy ;; *) run=sleep ;; esac
+                    case $out in *'"realtime":true'*) run=busy ;; *) run='sleep' ;; esac
                     [ -z "$m" ] || ok "mode $m, running $run$( [ "$m" = auto ] && [ -n "$why" ] && echo " ($why)")"
                 else note "can't read its status: run with sudo, or join group eta (sudo usermod -aG eta \$USER)"; fi
             else
