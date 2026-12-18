@@ -595,10 +595,12 @@ check() {
         grep -qs PREEMPT_RT "$PROC/sys/kernel/version" && rt=yes
         pc=$(conf_get "$CONF" poll_cpu)
         pc=${pc:-3}
-        iso=no
-        awk -v c="$pc" -F, '{for(i=1;i<=NF;i++){split($i,r,"-"); if(c>=r[1] && c<=(r[2]==""?r[1]:r[2])) f=1}} END{exit !f}' \
-            "$SYS/devices/system/cpu/isolated" 2>/dev/null && iso=yes
+        in_cpus() { awk -v c="$pc" -F, '{for(i=1;i<=NF;i++){split($i,r,"-"); if(c>=r[1] && c<=(r[2]==""?r[1]:r[2])) f=1}} END{exit !f}' "$1" 2>/dev/null; }
+        iso=no nohz=no
+        in_cpus "$SYS/devices/system/cpu/isolated" && iso=yes
+        in_cpus "$SYS/devices/system/cpu/nohz_full" && nohz=yes
         note "kernel PREEMPT_RT: $rt; poll_cpu $pc isolated: $iso (busy mode needs both)"
+        [ "$nohz" = yes ] || note "poll_cpu $pc is not nohz_full: busy mode also needs eta-tune to raise its kernel threads (/run/eta-rx/kthreads)"
         if [ -z "$ROOT" ]; then
             if service_active eta-rx; then
                 ok "eta-rx is running"
