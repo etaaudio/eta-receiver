@@ -1,0 +1,15 @@
+# ETA image only: set the receiver up on first boot (docs/designs/pi_receiver_release.md, item 7).
+# Runs on each boot until /etc/eta-rx.conf exists. Only the image build enables it; packages never do.
+[Unit]
+Description=ETA receiver first-boot setup
+ConditionPathExists=!/etc/eta-rx.conf
+# Imager's user is made in cloud-init's network stage (cloud-init.service before cloud-init 24.3).
+After=cloud-init-network.service cloud-init.service sound.target
+Before=eta-rx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/eta-setup receiver --firstboot
+
+[Install]
+WantedBy=multi-user.target

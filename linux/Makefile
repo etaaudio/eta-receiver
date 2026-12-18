@@ -51,6 +51,8 @@ install: all
 	install -D -m 0755 migrate.sh $(DESTDIR)/usr/lib/eta/migrate.sh
 	install -D -m 0755 first-config.sh $(DESTDIR)/usr/lib/eta/first-config.sh
 	install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/usr/share/eta/eta-rx.conf
+	install -D -m 0644 measured-boards $(DESTDIR)/usr/share/eta/measured-boards
+	install -D -m 0644 eta-firstboot.service $(DESTDIR)/usr/lib/systemd/system/eta-firstboot.service
 	install -D -m 0755 eta-rx/eta-rx.openrc $(DESTDIR)/usr/share/eta/eta-rx.openrc
 	install -D -m 0644 eta-rx/eta-rx.service $(DESTDIR)/etc/systemd/system/eta-rx.service
 	# sender device (off until enabled): systemctl enable --now eta-send

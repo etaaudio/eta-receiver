@@ -16,9 +16,14 @@
 #          --reconfigure redo an existing config (the old one is kept as .bak)
 #          --no-start    write the config, don't start anything
 #          --config-only receiver: write /etc/eta-rx.conf if there is none, nothing else (packages)
+#          --firstboot   receiver, ETA image's first boot: --config-only on eth0 with a USB DAC or HAT
+#                        (adds a missing HAT overlay and reboots), then adds the login user to group eta
+#
+# The mode is auto on a board in /usr/share/eta/measured-boards, else sleep (always sleep on Wi-Fi).
 #
 # Tests point it at a fake machine: ETA_ROOT (files), ETA_SYSFS, ETA_PROCFS, ETA_DT. With
-# ETA_ROOT set it runs no systemctl, modprobe or usermod. SPDX-License-Identifier: MIT
+# ETA_ROOT set it runs no systemctl, modprobe or usermod (it prints "would run: ..." for
+# systemctl reboot and usermod). SPDX-License-Identifier: MIT
 set -u
 
 ROOT=${ETA_ROOT:-}
@@ -27,7 +32,7 @@ PROC=${ETA_PROCFS:-/proc}
 DT=${ETA_DT:-/proc/device-tree}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-ROLE="" YES=0 RECONF=0 START=1 CONFIG_ONLY=0
+ROLE="" YES=0 RECONF=0 START=1 CONFIG_ONLY=0 FIRSTBOOT=0
 for a in "$@"; do
     case $a in
         receiver|sender|check) ROLE=$a ;;
@@ -35,7 +40,8 @@ for a in "$@"; do
         --reconfigure) RECONF=1 ;;
         --no-start) START=0 ;;
         --config-only) CONFIG_ONLY=1 YES=1 START=0 ROLE=receiver ;;
-        -h|--help) sed -n '2,22s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --firstboot) FIRSTBOOT=1 CONFIG_ONLY=1 YES=1 START=0 ROLE=receiver ;;
+        -h|--help) sed -n '2,26s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "eta-setup: unknown argument $a (see eta-setup --help)" >&2; exit 2 ;;
     esac
 done
@@ -62,6 +68,7 @@ yes_no() {   # yes_no <question> <y|n>: true for yes
     case $REPLY in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 lower() { tr '[:upper:]' '[:lower:]'; }
+run_cmd() { if [ -n "$ROOT" ]; then echo "would run: $*"; else "$@"; fi; }   # tests see side effects
 
 # ---------------------------------------------------------------- the machine
 
@@ -205,9 +212,12 @@ hat_check() {
     [ -e "$cfg" ] || cfg=$ROOT/boot/config.txt
     warn "HAT $vendor $product is fitted, but Linux shows no sound card for it."
     if [ -n "$overlay" ] && [ -e "$cfg" ]; then
-        if [ "$INTERACTIVE" = 1 ] && yes_no "  Add dtoverlay=$overlay to $cfg (a reboot is needed)?" y; then
+        if [ "$FIRSTBOOT" = 1 ] || { [ "$INTERACTIVE" = 1 ] && yes_no "  Add dtoverlay=$overlay to $cfg (a reboot is needed)?" y; }; then
             cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"
-            ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."
+            if [ "$FIRSTBOOT" = 1 ]; then
+                echo "eta-setup: added dtoverlay=$overlay; rebooting once"
+                run_cmd systemctl --no-block reboot
+            else ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."; fi
             exit 0
         fi
         note "add the line dtoverlay=$overlay to $cfg, reboot, and run eta-setup again"
@@ -256,6 +266,44 @@ choose_dac() {
         LABEL=$REPLY
         if [ -n "$LABEL" ]; then ok "senders will show \"$LABEL\""; else note "later: dac_label = <name> in /etc/eta-rx.conf"; fi
     fi
+}
+
+# First boot of the ETA image: no one to ask. eth0 (link or not: the sender may be asleep), and
+# a USB DAC or HAT; never HDMI or the headphone jack. No DAC: no config, so the next boot tries again.
+firstboot_choose() {
+    hat_check   # a HAT with a known missing overlay: adds it and reboots
+    if [ -e "$SYS/class/net/eth0" ]; then IFACE=eth0; else IFACE=$(best_port); fi
+    KIND=$(port_kind "$IFACE")
+    KIND=${KIND:-wired}
+    other=""
+    [ -e "$DT/hat/product" ] && other=1   # a HAT whose card name matches no known pattern
+    pick=$(list_dacs | sort -k1,1nr -k2,2n |
+        awk -v o="$other" '$5 == "usb" || $5 == "hat" || $5 == "spdif" || ($5 == "other" && o) { print; exit }')
+    [ -n "$pick" ] || { echo "eta-setup: no USB DAC or HAT found; plug one in and reboot"; exit 0; }
+    # shellcheck disable=SC2086
+    set -- $pick
+    DAC="hw:CARD=$4,DEV=$3" LABEL=""
+}
+
+# MODE (auto on a measured board, else sleep) and FAIR (its measured fair_server_ns, or "").
+# measured-boards: one board model per line, as /proc/device-tree/model without " Rev ...",
+# optionally followed by " | fair_server_ns=<n>".
+pick_mode() {
+    MODE=sleep FAIR=""
+    [ "${KIND:-wired}" = wifi ] && return   # Wi-Fi is experimental
+    list=$(template measured-boards measured-boards)
+    [ -n "$list" ] || return
+    model=$(tr -d '\000' < "$DT/model" 2>/dev/null)
+    [ -n "$model" ] || return
+    hit=$(awk -v m="$model" '
+        { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+        /^#/ || $0 == "" { next }
+        { b = $0; f = ""; i = index(b, "|"); if (i) { f = substr(b, i + 1); b = substr(b, 1, i - 1) }
+          sub(/[ \t]+$/, "", b); gsub(/^[ \t]+|[ \t]+$/, "", f)
+          if (m == b || index(m, b " Rev ") == 1) { print "auto " f; exit } }' "$list")
+    [ -n "$hit" ] || return
+    MODE=auto
+    case $hit in *fair_server_ns=*) FAIR=${hit##*fair_server_ns=} ;; esac
 }
 
 # ---------------------------------------------------------------- config files
@@ -322,13 +370,19 @@ explain_log() {
         *"Operation not permitted"*) note "no permission for raw network access: in a container, run it with --network host and CAP_NET_RAW" ;;
     esac
     case $1 in *"No such device"*|*"can't find interface"*) note "the port in the config doesn't exist: run sudo eta-setup --reconfigure" ;; esac
-    case $1 in *"busy"*PREEMPT*|*isolcpus*) note "busy mode needs a PREEMPT_RT kernel; set mode = sleep in /etc/eta-rx.conf" ;; esac
+    case $1 in *"refusing busy mode"*) note "busy mode needs a PREEMPT_RT kernel; set mode = sleep in /etc/eta-rx.conf" ;; esac
     case $1 in *snd-aloop*|*Loopback*|*"card ETA"*) note "the loopback sound driver (snd-aloop) is missing; see the sender check above" ;; esac
 }
 
 add_user_to_eta() {
     U=${SUDO_USER:-}
-    [ -z "$ROOT" ] && [ -n "$U" ] && [ "$U" != root ] && getent group eta >/dev/null || return 0
+    if [ -z "$U" ] && [ "$FIRSTBOOT" = 1 ]; then   # the user Imager made: first UID >= 1000 with a login shell
+        U=$(awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }' "$ROOT/etc/passwd" 2>/dev/null)
+        [ -n "$U" ] || { echo "eta-setup: no login user to add to group eta"; return 0; }
+    fi
+    [ -n "$U" ] && [ "$U" != root ] || return 0
+    [ -n "$ROOT" ] && { run_cmd usermod -aG eta "$U"; return 0; }
+    getent group eta >/dev/null || return 0
     id -nG "$U" | grep -qw eta && return 0
     usermod -aG eta "$U" && ok "added $U to group eta: log out and in again to use eta-tui without sudo"
 }
@@ -381,8 +435,12 @@ setup_receiver() {
         fi
     fi
 
-    choose_port "sender"
-    choose_dac
+    if [ "$FIRSTBOOT" = 1 ]; then firstboot_choose
+    else
+        choose_port "sender"
+        choose_dac
+    fi
+    pick_mode
     BUFFER=50
     if [ "$KIND" = wifi ]; then
         BUFFER=200
@@ -399,15 +457,17 @@ setup_receiver() {
     fi
     set_key "$CONF" interface "$IFACE" '%s = %s'
     set_key "$CONF" alsa_device "$DAC" '%s = %s'
-    set_key "$CONF" mode sleep '%s = %s'
+    set_key "$CONF" mode "$MODE" '%s = %s'
+    [ -n "$FAIR" ] && set_key "$CONF" fair_server_ns "$FAIR" '%s = %s'
     set_key "$CONF" buffer_ms "$BUFFER" '%s = %s'
     [ -n "${LABEL:-}" ] && set_key "$CONF" dac_label "$LABEL" '%s = %s'
     echo
     if [ "$CONFIG_ONLY" = 1 ]; then
-        echo "eta-receiver: wrote /etc/eta-rx.conf (interface $IFACE, DAC $DAC, mode sleep); sudo eta-setup to change it"
+        echo "eta-receiver: wrote /etc/eta-rx.conf (interface $IFACE, DAC $DAC, mode $MODE); sudo eta-setup to change it"
+        [ "$FIRSTBOOT" = 1 ] && add_user_to_eta
         exit 0
     fi
-    ok "wrote ${CONF#"$ROOT"} (interface $IFACE, DAC $DAC, mode sleep, buffer $BUFFER ms)"
+    ok "wrote ${CONF#"$ROOT"} (interface $IFACE, DAC $DAC, mode $MODE, buffer $BUFFER ms)"
     # A DAC or buffer picked earlier in eta-tui is saved and wins over the config: clear it.
     STATE=$ROOT$(conf_get "$CONF" state_dir)
     [ "$STATE" != "$ROOT" ] || STATE=$ROOT/var/lib/eta-rx
@@ -423,7 +483,9 @@ finish_receiver() {
     echo
     if [ "$PROBLEMS" = 0 ]; then echo "Done. On the sender, pick \"ETA: <DAC>\" and play. Watch this end with: eta-tui"
     else echo "Finished with $PROBLEMS warning(s) above. Check again any time with: eta-setup check"; fi
-    note "mode = sleep runs on any kernel; busy (real-time) mode: see docs/INSTALL.md"
+    if [ "$(conf_get "$ROOT/etc/eta-rx.conf" mode)" = sleep ]; then
+        note "mode = sleep runs on any kernel; busy (real-time) mode: see docs/INSTALL.md"
+    fi
 }
 
 # ---------------------------------------------------------------- sender
@@ -529,12 +591,24 @@ check() {
         if [ -s "$st/output" ] && [ "$(cat "$st/output")" != "$d" ]; then
             note "eta-tui's DAC choice, $(cat "$st/output"), is in use instead (sudo eta-setup --reconfigure resets it)"
         fi
+        rt=no
+        grep -qs PREEMPT_RT "$PROC/sys/kernel/version" && rt=yes
+        pc=$(conf_get "$CONF" poll_cpu)
+        pc=${pc:-3}
+        iso=no
+        awk -v c="$pc" -F, '{for(i=1;i<=NF;i++){split($i,r,"-"); if(c>=r[1] && c<=(r[2]==""?r[1]:r[2])) f=1}} END{exit !f}' \
+            "$SYS/devices/system/cpu/isolated" 2>/dev/null && iso=yes
+        note "kernel PREEMPT_RT: $rt; poll_cpu $pc isolated: $iso (busy mode needs both)"
         if [ -z "$ROOT" ]; then
             if service_active eta-rx; then
                 ok "eta-rx is running"
                 if out=$(eta-rx --status 2>&1); then
                     dac=$(echo "$out" | sed -n 's/.*"dac":{"name":"\([^"]*\)".*/\1/p')
                     if [ -n "$dac" ]; then ok "DAC open: $dac"; else warn "the DAC isn't open (in use by something else?)"; fi
+                    m=$(echo "$out" | sed -n 's/.*"mode":"\([a-z]*\)".*/\1/p')
+                    why=$(echo "$out" | sed -n 's/.*"realtime_reason":"\([^"]*\)".*/\1/p')
+                    case $out in *'"realtime":true'*) run=busy ;; *) run=sleep ;; esac
+                    [ -z "$m" ] || ok "mode $m, running $run$( [ "$m" = auto ] && [ -n "$why" ] && echo " ($why)")"
                 else note "can't read its status: run with sudo, or join group eta (sudo usermod -aG eta \$USER)"; fi
             else
                 warn "eta-rx isn't running, so /run/eta-rx/eta-rx.sock doesn't exist (it's made at start). Last messages:"

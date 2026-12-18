@@ -3,6 +3,8 @@
 Description=ETA receiver
 After=network.target sound.target
 Wants=network.target
+# The ETA image enables this before first boot writes the config: skip, don't restart-loop.
+ConditionPathExists=/etc/eta-rx.conf
 
 [Service]
 Type=simple

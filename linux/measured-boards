@@ -1,0 +1,7 @@
+# Boards measured to gain from busy (real-time) mode: eta-setup gives them mode = auto, every other
+# board mode = sleep. A board is listed only after a 12-hour run on it shows 0 underruns and a lower
+# packet-arrival p99.9 than sleep mode (docs/HARDWARE.md records each result and its kernel version).
+#
+# One line per board: /proc/device-tree/model without " Rev ...", optionally followed by
+# " | fair_server_ns=<n>", the value the measurement settled. Example:
+#   Raspberry Pi 4 Model B | fair_server_ns=0
