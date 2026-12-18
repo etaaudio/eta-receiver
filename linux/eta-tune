@@ -36,6 +36,12 @@ if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 12 ]; }; then
     else
         log "fair_server_ns not set in $CONF; leaving the kernel default"
     fi
+    # eta-rx runs as user eta and can't read debugfs: record the value for its busy-mode check.
+    if rt=$(cat "/sys/kernel/debug/sched/fair_server/cpu$POLL/runtime" 2>/dev/null) && [ -d /run/eta-rx ]; then
+        step "record fair server cpu$POLL = $rt ns" sh -c "echo 'cpu$POLL $rt' > /run/eta-rx/fair_server && chmod 644 /run/eta-rx/fair_server"
+    else
+        log "can't read the fair server runtime for cpu$POLL (or no /run/eta-rx); eta-rx will refuse busy mode"
+    fi
 fi
 
 # 3-4. Network interrupts on irq_cpu, and irqbalance stopped so they stay there.

@@ -64,38 +64,45 @@ static bool in_cpulist(const char *list, int cpu)
     return false;
 }
 
-/* Busy mode needs the real-time setup (design: Receiver, real-time setup). */
+/* Busy mode needs the real-time setup (design: Receiver, real-time setup). Logs every failed
+ * check; the first one's short name goes in rx.busy_reason (status socket). */
+#define FAIL(why) do { if (ok) snprintf(rx.busy_reason, sizeof rx.busy_reason, "%s", why); ok = false; } while (0)
 static bool busy_checks(int cpu)
 {
     bool ok = true;
     char buf[256];
     struct utsname u;
     uname(&u);
-    if (!strstr(u.version, "PREEMPT_RT")) { fprintf(stderr, "eta-rx: kernel is not PREEMPT_RT (uname -v: %s)\n", u.version); ok = false; }
+    if (!strstr(u.version, "PREEMPT_RT")) { fprintf(stderr, "eta-rx: kernel is not PREEMPT_RT (uname -v: %s)\n", u.version); FAIL("not PREEMPT_RT"); }
     if (!read_line("/proc/sys/kernel/sched_rt_runtime_us", buf, sizeof buf) || strcmp(buf, "-1")) {
         fprintf(stderr, "eta-rx: real-time throttling is on (kernel.sched_rt_runtime_us must be -1; eta-tune sets it)\n");
-        ok = false;
+        FAIL("rt throttling on");
     }
     if (!read_line("/sys/devices/system/cpu/isolated", buf, sizeof buf) || !in_cpulist(buf, cpu)) {
         fprintf(stderr, "eta-rx: poll_cpu %d is not isolated (add isolcpus=%d nohz_full=%d rcu_nocbs=%d to the boot line)\n", cpu, cpu, cpu, cpu);
-        ok = false;
+        FAIL("poll_cpu not isolated");
     }
     int maj = 0, min = 0;
     sscanf(u.release, "%d.%d", &maj, &min);
     if (maj > 6 || (maj == 6 && min >= 12)) {
-        char path[96];
-        snprintf(path, sizeof path, "/sys/kernel/debug/sched/fair_server/cpu%d/runtime", cpu);
-        if (!read_line(path, buf, sizeof buf)) {
-            fprintf(stderr, "eta-rx: can't read %s (debugfs needed on kernel 6.12+; eta-tune mounts it)\n", path);
-            ok = false;
-        } else if (conf[K_FAIR].value[0] && strcmp(buf, conf[K_FAIR].value)) {
-            fprintf(stderr, "eta-rx: fair server runtime is %s, config wants %s (run eta-tune)\n", buf, conf[K_FAIR].value);
-            ok = false;
+        /* debugfs is root-only: eta-tune (root, ExecStartPre) writes "cpu<N> <runtime>" here. */
+        static const char path[] = "/run/eta-rx/fair_server";
+        int n = -1;
+        char rt[64];
+        if (!read_line(path, buf, sizeof buf) || sscanf(buf, "cpu%d %63s", &n, rt) != 2) {
+            fprintf(stderr, "eta-rx: can't read %s (eta-tune writes it on kernel 6.12+)\n", path);
+            FAIL("fair server");
+        } else if (n != cpu) {
+            fprintf(stderr, "eta-rx: %s is for cpu%d, poll_cpu is %d (run eta-tune)\n", path, n, cpu);
+            FAIL("fair server");
+        } else if (conf[K_FAIR].value[0] && strcmp(rt, conf[K_FAIR].value)) {
+            fprintf(stderr, "eta-rx: fair server runtime is %s, config wants %s (run eta-tune)\n", rt, conf[K_FAIR].value);
+            FAIL("fair server");
         }
     }
-    if (!ok) fprintf(stderr, "eta-rx: refusing busy mode. For development, set mode = sleep in the config.\n");
     return ok;
 }
+#undef FAIL
 
 static void usage(void)
 {
@@ -146,10 +153,18 @@ int main(int argc, char **argv)
     }
     if (!conf[K_IFACE].value[0]) { fprintf(stderr, "eta-rx: set interface = <name> in %s\n", config); return 1; }
     if (!conf[K_NAME].value[0] && gethostname(conf[K_NAME].value, sizeof conf[K_NAME].value - 1)) strcpy(conf[K_NAME].value, "eta-rx");
-    rx.busy = !strcmp(conf[K_MODE].value, "busy");
-    if (!rx.busy && strcmp(conf[K_MODE].value, "sleep")) { fprintf(stderr, "eta-rx: mode must be busy or sleep\n"); return 1; }
+    const char *mv = conf[K_MODE].value;
+    if (!strcmp(mv, "busy")) rx.mode = MODE_BUSY;
+    else if (!strcmp(mv, "sleep")) rx.mode = MODE_SLEEP;
+    else if (!strcmp(mv, "auto")) rx.mode = MODE_AUTO;
+    else { fprintf(stderr, "eta-rx: mode must be busy, sleep or auto\n"); return 1; }
     int cpu = atoi(conf[K_POLL_CPU].value);
-    if (rx.busy && !busy_checks(cpu)) return 1;
+    rx.busy = rx.mode != MODE_SLEEP && busy_checks(cpu);
+    if (rx.mode == MODE_BUSY && !rx.busy) {
+        fprintf(stderr, "eta-rx: refusing busy mode. For development, set mode = sleep in the config.\n");
+        return 1;
+    }
+    if (rx.mode == MODE_AUTO && !rx.busy) fprintf(stderr, "eta-rx: busy mode unavailable (%s); running sleep mode\n", rx.busy_reason);
     int nsim = 0;   /* one simulated DAC per sim_ppm value (revision 1.10) */
     for (char *q = conf[K_SIM_PPM].value, *e; nsim < RX_MAX_DACS; q = e) {
         rx.sim_ppm[nsim] = strtod(q, &e);
@@ -200,6 +215,8 @@ int main(int argc, char **argv)
 
     pthread_attr_t at;
     pthread_attr_init(&at);
+    cpu_set_t all;
+    sched_getaffinity(0, sizeof all, &all);
     if (rx.busy) {   /* polling thread: SCHED_FIFO 80 on the isolated core; the helper stays off it */
         struct sched_param sp = { .sched_priority = 80 };
         cpu_set_t set;
@@ -216,7 +233,15 @@ int main(int argc, char **argv)
     }
     setenv("AVAHI_COMPAT_NOWARN", "1", 0);   /* Avahi's dns_sd.h layer (dnssd.c) otherwise warns on every start */
     pthread_t poll;
-    if ((r = pthread_create(&poll, &at, poll_main, NULL))) {
+    if ((r = pthread_create(&poll, &at, poll_main, NULL)) && rx.busy && rx.mode == MODE_AUTO) {
+        /* e.g. no CAP_SYS_NICE: auto falls back to sleep mode on every core */
+        fprintf(stderr, "eta-rx: busy mode unavailable (SCHED_FIFO: %s); running sleep mode\n", strerror(r));
+        snprintf(rx.busy_reason, sizeof rx.busy_reason, "SCHED_FIFO");
+        rx.busy = false;
+        sched_setaffinity(0, sizeof all, &all);
+        r = pthread_create(&poll, NULL, poll_main, NULL);
+    }
+    if (r) {
         fprintf(stderr, "eta-rx: polling thread: %s%s\n", strerror(r), r == EPERM ? " (needs CAP_SYS_NICE)" : "");
         return 1;
     }

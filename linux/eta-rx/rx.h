@@ -225,6 +225,8 @@ extern struct rx {
     eta_histo arrival, write;
     _Atomic bool quit;
     bool busy, verify;
+    enum rx_mode { MODE_SLEEP, MODE_BUSY, MODE_AUTO } mode;   /* config mode; busy is whether busy mode runs */
+    char busy_reason[32];      /* the first failed busy-mode check, or SCHED_FIFO; "" while busy */
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */
     _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */

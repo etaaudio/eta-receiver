@@ -645,6 +645,9 @@ static int build_status(char *o, size_t cap)
     P("{\"ok\":true,\"version\":1,\"role\":\"receiver\",\"uptime_s\":%.1f,\"state\":\"%s\",\"buffer_ms\":%u,\"name\":", (double)(rx_mono() - h.start_ns) * 1e-9, stname[h.st],
       (unsigned)atomic_load(&rx.buffer_ms));
     S(h.name);
+    static const char *const modename[] = { [MODE_SLEEP] = "sleep", [MODE_BUSY] = "busy", [MODE_AUTO] = "auto" };
+    P(",\"mode\":\"%s\",\"realtime\":%s,\"realtime_reason\":", modename[rx.mode], rx.busy ? "true" : "false");
+    S(rx.busy_reason);
     P(",\"interface\":");
     S(rx.ifname);
     P(",\"mtu\":%u,\"udp\":%s,\"binding\":", rx.net.mtu, rx.net.udp_fd >= 0 ? "true" : "false");
