@@ -1,0 +1,115 @@
+.\" SPDX-License-Identifier: MIT
+.TH ETA-TUI 1 "2026-12-21" "ETA 0.4.6" "ETA"
+.SH NAME
+eta-tui \- ETA status and control in the terminal
+.SH SYNOPSIS
+.B eta-tui
+.RB [ \-\-socket
+.IR path ]
+.br
+.B eta-tui play
+.IR "file or folder" ...
+.br
+.B eta-tui group
+.RI [ receiver ,... | \fB\-\-off\fR]
+.br
+.B eta-tui \-\-once
+.RB [ \-\-svg
+.IR file ]
+.RB [ \-\-wait
+.IR s ]
+.SH DESCRIPTION
+.B eta-tui
+shows a live view of an ETA sender or receiver on this machine: link, buffer level, clock
+error, history graph, pairing.
+It talks to the status socket of
+.BR eta-rx (8)
+or
+.BR eta-send (1)
+on Linux, and of
+.BR etad (8)
+on the Mac.
+.SH COMMANDS
+.TP
+.BI play " files or folders" ...
+Play them on this sender (FLAC, WAV, AIFF, DSF, DFF; folders in name order, up to 200
+tracks), then show the view.
+.TP
+.B group
+Show the receivers this sender plays to in sync: role, sync error, slips.
+.TP
+.BI group " a" , b ,...
+Play to these receivers in sync (a NAME, or 8 or more hex digits of the DEVICE_ID); the first
+leads the clock.
+.B "group \-\-off"
+goes back to one receiver.
+.SH OPTIONS
+.TP
+.BI \-\-socket " path"
+Status socket to use instead of the default.
+.TP
+.B \-\-once
+Print one frame as text and exit (scripts and tests).
+.BR \-\-once\-picker ,
+.BR \-\-once\-pairing ,
+.BR \-\-once\-outputs ,
+.BR \-\-once\-buffer ,
+.B \-\-once\-cycle
+and
+.B \-\-once\-group
+do the same with that popup open.
+.TP
+.BI \-\-svg " file"
+Save the frame as an SVG picture.
+.TP
+.BI \-\-wait " s"
+Poll this long first, so the history graph has data.
+.SH KEYS
+.TP
+.B q
+Quit (or close a popup).
+.TP
+.B f
+Pick files to play (sender).
+.TP
+.B o
+Receiver's output DAC(s); space ticks several, the first ticked leads.
+.TP
+.B b
+Receiver's buffer level.
+.TP
+.B c
+Send cycle (sender).
+.TP
+.B i
+Network path (sender).
+.TP
+.B p
+Pairing; inside it,
+.B u
+unpairs.
+.TP
+.B g
+Group of receivers (sender).
+.TP
+.B "space  < >  \(<-  \(->  x"
+While playing: pause, previous and next track, seek, stop.
+.PP
+Arrow keys or
+.BR j / k
+move in lists.
+.SH FILES
+.TP
+.I /run/eta-rx/eta-rx.sock
+Receiver (Linux).
+.TP
+.IR /run/eta-send/eta-send.sock ", " $XDG_RUNTIME_DIR/eta-send.sock
+Sender (Linux).
+.TP
+.I /var/run/eta/etad.sock
+Sender (Mac), group admin.
+.SH SEE ALSO
+.BR eta-rx (8),
+.BR eta-send (1),
+.BR eta (1),
+.BR etad (8)

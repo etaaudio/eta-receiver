@@ -1,0 +1,104 @@
+.\" SPDX-License-Identifier: MIT
+.TH ETA-RX.CONF 5 "2026-12-21" "ETA 0.4.6" "ETA"
+.SH NAME
+eta-rx.conf \- ETA receiver configuration
+.SH DESCRIPTION
+.I /etc/eta-rx.conf
+is read by
+.BR eta-rx (8)
+and by
+.B eta-tune
+before it starts.
+Each line is
+.IB key " = " value ;
+lines starting with
+.B #
+are comments.
+A missing key takes the default shown.
+.BR eta-setup (8)
+writes this file; restart the service after editing it:
+.B systemctl restart eta-rx
+.SH KEYS
+.TP
+.B interface
+Network interface wired to the sender, e.g.
+.BR eth0 .
+Required.
+.TP
+.B name
+Name senders show for this receiver.
+Default: the hostname.
+.TP
+.BR alsa_device " (hw:0)"
+ALSA device of the DAC (list them with
+.BR "aplay \-l" ).
+Up to four, space-separated, play in sync; the first leads the clock.
+.TP
+.B dac_label
+Name senders show for the DAC instead of the sound card's own, e.g. the DAC behind an S/PDIF HAT.
+.TP
+.BR mode " (busy)"
+.B busy
+polls on an isolated real-time core (needs PREEMPT_RT and
+.BR isolcpus= );
+.B sleep
+has no real-time needs (development and testing);
+.B auto
+is busy when the real-time setup is complete, otherwise sleep, with the reason in the log.
+.TP
+.BR poll_cpu " (3), " irq_cpu " (2)"
+Core the polling thread owns, and the core network interrupts go to.
+.TP
+.B fair_server_ns
+Kernel 6.12 and later: fair-server runtime on
+.BR poll_cpu ,
+in ns.
+Unset leaves the kernel default.
+.TP
+.BR buffer_ms " (50)"
+Buffer level, 10 to 500 ms.
+Larger rides out network stalls (Wi-Fi); smaller lowers latency.
+Below about 30 needs
+.BR "mode = busy" .
+A level chosen in
+.BR eta-tui (1)
+is kept in
+.B state_dir
+and overrides this.
+.TP
+.BR dac_latency_us " (0)"
+The DAC's own latency past its driver, \-100000 to 100000 \(mcs, so receivers with different DACs line up in a group.
+.TP
+.BR dac_quiet_start " (on)"
+With several DACs, a follower starts on 100 ms of silence and joins on the leader's frame.
+.B off
+plays at once and catches up over the next seconds.
+.TP
+.BR dnssd " (on)"
+Announce this receiver with DNS-SD
+.RB ( _eta._udp ,
+through avahi-daemon).
+.TP
+.BR remote_control " (on)"
+Let paired senders change
+.B buffer_ms
+and the DAC.
+.TP
+.BR state_dir " (/var/lib/eta-rx)"
+Where the pairing, chosen DACs and DEVICE_ID are kept.
+.TP
+.BR sim_ppm " (0)"
+With
+.B \-\-no\-alsa
+only: the simulated DAC's clock offset in ppm; several values make several DACs.
+.SH EXAMPLE
+.nf
+interface = eth0
+name = Living room
+alsa_device = hw:CARD=Modi,DEV=0
+mode = auto
+buffer_ms = 50
+.fi
+.SH SEE ALSO
+.BR eta-rx (8),
+.BR eta-setup (8)

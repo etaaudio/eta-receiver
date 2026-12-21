@@ -1,0 +1,90 @@
+.\" SPDX-License-Identifier: MIT
+.TH ETA-SETUP 8 "2026-12-21" "ETA 0.4.6" "ETA"
+.SH NAME
+eta-setup \- set this Linux machine up as an ETA receiver or sender
+.SH SYNOPSIS
+.B sudo eta-setup
+.RB [ receiver | sender ]
+.RB [ \-\-yes ]
+.RB [ \-\-reconfigure ]
+.RB [ \-\-no\-start ]
+.br
+.B eta-setup check
+.SH DESCRIPTION
+.B eta-setup
+finds the network port (wired with a link first, then Wi-Fi) and the DAC (USB, then a DAC or
+S/PDIF HAT, then HDMI), shows each choice and lets you change it, writes the configuration,
+starts the service and checks that it came up.
+It also spots a Raspberry Pi HAT whose overlay is missing, and machines that can't take part
+(Chromebook Linux, WSL, containers without the host's network).
+.PP
+The receiver's
+.B mode
+is
+.B auto
+on a board listed in
+.IR /usr/share/eta/measured-boards ,
+else
+.B sleep
+(always
+.B sleep
+on Wi-Fi).
+.PP
+With no role it asks which one.
+.TP
+.B receiver
+Play to a DAC on this machine: writes
+.BR eta-rx.conf (5)
+and starts
+.BR eta-rx (8).
+.TP
+.B sender
+Send what apps here play (the
+.B eta
+ALSA device) to a receiver: writes
+.I /etc/default/eta-send
+and starts the
+.B eta-send
+service; see
+.BR eta-send (1).
+.TP
+.B check
+Report what is set up, what is running and what is wrong.
+Changes nothing and needs no root.
+.SH OPTIONS
+.TP
+.BR \-y ", " \-\-yes
+Take the detected choices and ask nothing.
+.TP
+.B \-\-reconfigure
+Redo an existing configuration; the old one is kept as
+.IR .bak .
+.TP
+.B \-\-no\-start
+Write the configuration but start nothing.
+.TP
+.B \-\-config\-only
+Receiver: write
+.I /etc/eta-rx.conf
+if there is none, nothing else (used by packages).
+.TP
+.B \-\-firstboot
+Receiver, on the ETA image's first boot:
+.B \-\-config\-only
+on eth0 with a USB DAC or HAT, adding a missing HAT overlay and rebooting, then adding the
+login user to group
+.BR eta .
+.TP
+.BR \-h ", " \-\-help
+Show a short help.
+.SH EXAMPLES
+.nf
+sudo eta-setup                    # asks receiver or sender
+sudo eta-setup receiver \-\-yes     # take what it finds
+eta-setup check                   # what is wrong
+.fi
+.SH SEE ALSO
+.BR eta-rx (8),
+.BR eta-rx.conf (5),
+.BR eta-send (1),
+.BR eta-tui (1)

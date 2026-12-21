@@ -1,0 +1,108 @@
+.\" SPDX-License-Identifier: MIT
+.TH ETA-RX 8 "2026-12-21" "ETA 0.4.6" "ETA"
+.SH NAME
+eta-rx \- ETA receiver: plays a sender's stream on a DAC
+.SH SYNOPSIS
+.B eta-rx
+.RB [ \-\-config
+.IR path ]
+.RB [ \-\-no\-alsa ]
+.RB [ \-\-verify ]
+.RB [ \-\-seconds
+.IR n ]
+.RB [ \-\-status\-socket
+.IR path ]
+.RB [ \-\-foreground ]
+.br
+.B eta-rx \-\-status
+.br
+.B eta-rx \-\-unpair
+.RB [ \-\-config
+.IR path ]
+.SH DESCRIPTION
+.B eta-rx
+receives audio from an ETA sender (a Mac running
+.BR etad (8),
+or
+.BR eta-send (1)
+on Linux or Windows) over a direct network link and plays it, bit-perfect, on one DAC or on
+up to four DACs in sync.
+It pairs with the first sender it hears and keeps that pairing in its state directory.
+.PP
+It normally runs as the
+.B eta-rx
+systemd service (or OpenRC script) as user
+.BR eta ,
+started after
+.B /usr/lib/eta/eta-tune
+has applied the real-time and network settings from
+.BR eta-rx.conf (5).
+Set it up with
+.BR eta-setup (8)
+rather than by hand.
+.SH OPTIONS
+.TP
+.BI \-\-config " path"
+Read this configuration instead of
+.IR /etc/eta-rx.conf .
+.TP
+.B \-\-status
+Print the running receiver's status as JSON (from its status socket) and exit.
+.TP
+.B \-\-unpair
+Forget the paired sender, so the next one heard pairs.
+Use it when a sender reports
+.I receiver is paired with another sender.
+.TP
+.B \-\-no\-alsa
+Play to simulated DACs instead of ALSA (testing; see
+.B sim_ppm
+in
+.BR eta-rx.conf (5)).
+.TP
+.B \-\-verify
+Check the sender's test signal sample by sample and print a summary on exit (testing).
+.TP
+.BI \-\-seconds " n"
+Exit after
+.I n
+seconds (testing).
+.TP
+.BI \-\-status\-socket " path"
+Serve status here instead of
+.IR /run/eta-rx/eta-rx.sock .
+.TP
+.B \-\-foreground
+Accepted for compatibility; eta-rx always runs in the foreground.
+.SH FILES
+.TP
+.I /etc/eta-rx.conf
+Configuration; see
+.BR eta-rx.conf (5).
+The template is
+.IR /usr/share/eta/eta-rx.conf .
+.TP
+.I /var/lib/eta-rx
+Pairing, chosen DACs, buffer level and this receiver's DEVICE_ID.
+.TP
+.I /run/eta-rx/eta-rx.sock
+Status socket, group
+.BR eta ;
+.BR eta-tui (1)
+reads it.
+.SH EXAMPLES
+.nf
+systemctl status eta-rx           # is it running
+journalctl -u eta-rx \-f           # its log, eta-tune's checks included
+eta-rx \-\-status                   # status as JSON
+eta-tui                           # status, DAC and buffer, interactively
+sudo systemctl stop eta-rx && sudo \-u eta eta-rx \-\-unpair && sudo systemctl start eta-rx
+.fi
+.SH EXIT STATUS
+0 on success, 1 on a runtime error, 2 on a usage error.
+.SH SEE ALSO
+.BR eta-rx.conf (5),
+.BR eta-setup (8),
+.BR eta-tui (1),
+.BR eta-send (1),
+.BR eta (1)

@@ -65,6 +65,7 @@ install: all
 	[ -n "$(DESTDIR)" ] || ! command -v systemctl >/dev/null || systemctl daemon-reload
 	[ -e $(DESTDIR)/etc/eta-rx.conf ] || install -D -m 0644 eta-rx/eta-rx.conf $(DESTDIR)/etc/eta-rx.conf
 	[ ! -x ../tools/eta-tui/target/release/eta-tui ] || install -D -m 0755 ../tools/eta-tui/target/release/eta-tui $(DESTDIR)/usr/bin/eta-tui
+	for m in eta-rx.8 eta-setup.8 eta-rx.conf.5 eta-send.1 eta-tui.1; do install -D -m 0644 ../man/$$m $(DESTDIR)/usr/share/man/man$${m##*.}/$$m; done
 	[ ! -e /run/eta-rx.enable ] || { rm -f /run/eta-rx.enable; systemctl enable --now eta-rx; }
 
 clean:
