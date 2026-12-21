@@ -468,9 +468,18 @@ impl App {
             }
             KeyCode::Char('p') => self.open_pairing(),
             KeyCode::Char('g') if self.sender() => self.open_group(),
-            KeyCode::Char('s') if self.sender() => {   // stop / start the sender (standby)
-                let on = self.status.as_ref().ok().and_then(|v| v.get("standby")).and_then(Value::as_bool) == Some(true);
-                if on { self.run("standby off", "sender started") } else { self.run("standby on", "sender stopped") }
+            KeyCode::Char('s') if self.sender() => {   // the sender's mode: normal -> priority -> standby -> normal
+                let next = match self.status.as_ref().ok().and_then(|v| v.get("sender_mode")).and_then(Value::as_str) {
+                    Some("priority") => "standby",
+                    Some("standby") => "normal",
+                    _ => "priority",
+                };
+                let note = match next {
+                    "priority" => "sender: priority (always ready, more CPU)",
+                    "standby" => "sender: standby (nothing is sent)",
+                    _ => "sender: normal (idles when silent)",
+                };
+                self.run(&format!("sender {next}"), note)
             }
             KeyCode::Char('u') => self.unpair_confirm = true,
             _ => {}
@@ -743,8 +752,8 @@ fn sender_verdict(v: &Value) -> (String, Color) {
     let state = txt(v, &["state"]);
     let problems = ["gaps", "underruns"].iter().filter_map(|k| num(v, &["rx", k])).sum::<f64>() + num(v, &["late_cycles"]).unwrap_or(0.0);
     let running = get(v, &["rx", "output_running"]).and_then(Value::as_bool) == Some(true);
-    if get(v, &["standby"]).and_then(Value::as_bool) == Some(true) {
-        return ("sender stopped: nothing is sent (s starts it)".into(), Color::DarkGray);
+    if txt(v, &["sender_mode"]) == "standby" {
+        return ("standby: nothing is sent (s changes the sender mode)".into(), Color::DarkGray);
     }
     match state.as_str() {
         "STREAMING" if running && problems == 0.0 => ("playing, no dropouts".into(), Color::Green),
@@ -1274,8 +1283,8 @@ fn main() -> std::io::Result<()> {
         let mut last = Instant::now();
         loop {
             terminal.draw(|f| draw(f, &app))?;
-            // sender stopped: poll once a second, not 5 times
-            let standby = app.status.as_ref().ok().and_then(|v| v.get("standby")).and_then(Value::as_bool) == Some(true);
+            // standby: poll once a second, not 5 times
+            let standby = app.status.as_ref().ok().and_then(|v| v.get("sender_mode")).and_then(Value::as_str) == Some("standby");
             let every = if standby { Duration::from_secs(1) } else { POLL };
             if event::poll(every.saturating_sub(last.elapsed()))? {
                 if let Event::Key(k) = event::read()? {
