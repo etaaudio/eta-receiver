@@ -1,5 +1,6 @@
 # Build outputs
 /linux/eta-send/eta-send
+/linux/eta-send/eta-send-stub
 /linux/eta-send/eta-send-mac
 /linux/eta-rx/eta-rx
 /linux/eta-hwstamp
