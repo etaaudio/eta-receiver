@@ -15,6 +15,11 @@
 #include <unistd.h>
 
 #define MS 1000000ull
+/* How long the helper sleeps between looks at the control queue. Every wake-up costs the CPUs beside
+ * the polling core a timer interrupt and more, so it looks seldom unless a sender is talking to us:
+ * nothing else it does is due more often than every 100 ms. */
+#define NAP_BUSY_NS  (2 * MS)        /* for a second after a control packet: OPEN, PROBE and CLOSE come in a row */
+#define NAP_NS       (10 * MS)
 #define DAC_RELEASE_NS (5000 * MS)   /* longer than the gap between tracks, short enough to switch players */
 enum st { UNPAIRED = ETA_ST_UNPAIRED, IDLE = ETA_ST_IDLE, STREAMING = ETA_ST_STREAMING, NO_DAC = ETA_ST_NO_DAC };
 static const char *const stname[] = { "UNPAIRED", "IDLE", "STREAMING", "NO_DAC" };
@@ -1086,12 +1091,14 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
      * e.g. after a DAC swap and restart. Tell it now rather than waiting for a HELLO. */
     if (h.paired) caps_to_all();   /* a UDP peer's port is learned from its next packet */
 
+    uint64_t heard = 0;   /* when the last control packet came */
     while (!*stop) {
         uint64_t now = rx_mono();
         uint32_t tail = atomic_load_explicit(&rx.q.tail, memory_order_relaxed);
         while (tail != atomic_load_explicit(&rx.q.head, memory_order_acquire)) {
             __typeof__(rx.q.slot[0]) *sl = &rx.q.slot[tail % RX_CTRLQ];
             on_ctrl(sl->data, sl->len, &sl->src);
+            heard = now;
             atomic_store_explicit(&rx.q.tail, ++tail, memory_order_release);
         }
         rx_snap s = get_snap();
@@ -1155,7 +1162,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
         dnssd_poll();
         if (h.verify_done_at && now >= h.verify_done_at) break;
         if (seconds > 0 && now - h.start_ns >= (uint64_t)(seconds * 1e9)) break;
-        struct timespec ts = { 0, 1000000 };
+        struct timespec ts = { 0, (long)(now - heard < 1000 * MS ? NAP_BUSY_NS : NAP_NS) };
         nanosleep(&ts, NULL);
     }
     dnssd_stop();
