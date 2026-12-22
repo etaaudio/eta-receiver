@@ -27,6 +27,10 @@ or
 .BR eta-send (1)
 on Linux or Windows) over a direct network link and plays it, bit-perfect, on one DAC or on
 up to four DACs in sync.
+It opens the DAC for a stream and lets go of it 5 seconds after the stream ends, so other
+players on the same machine can use it in between; with
+.B hog = on
+it keeps it.
 It pairs with the first sender it hears and keeps that pairing in its state directory.
 .PP
 It normally runs as the

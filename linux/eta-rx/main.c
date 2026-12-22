@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -37,6 +37,7 @@ static eta_conf_kv conf[K_N] = {
     [K_REMOTE] = { "remote_control", "", "on" },   /* SPEC 7.4: paired senders may change buffer and device */
     [K_DACLAT] = { "dac_latency_us", "", "0" },    /* SPEC 10.3: the DAC's latency past the driver, for group sync */
     [K_LABEL] = { "dac_label", "", "" },
+    [K_HOG] = { "hog", "", "off" },   /* on: keep the DAC open between streams, so no other player can take it */
     [K_QUIET] = { "dac_quiet_start", "", "on" },   /* revision 1.10: follower DACs start on 100 ms of silence */   /* the DAC's name for senders, e.g. the DAC behind an S/PDIF output */
 };
 
@@ -186,6 +187,11 @@ int main(int argc, char **argv)
         return 2;
     }
     rx.dac_quiet_start = !strcmp(conf[K_QUIET].value, "on");
+    if (strcmp(conf[K_HOG].value, "on") && strcmp(conf[K_HOG].value, "off")) {
+        fprintf(stderr, "eta-rx: hog must be on or off\n");
+        return 2;
+    }
+    rx.hog = !strcmp(conf[K_HOG].value, "on");
     long dl = strtol(conf[K_DACLAT].value, NULL, 10);
     if (dl < -100000 || dl > 100000) {
         fprintf(stderr, "eta-rx: dac_latency_us must be -100000..100000\n");

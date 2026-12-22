@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #define MS 1000000ull
+#define DAC_RELEASE_NS (5000 * MS)   /* longer than the gap between tracks, short enough to switch players */
 enum st { UNPAIRED = ETA_ST_UNPAIRED, IDLE = ETA_ST_IDLE, STREAMING = ETA_ST_STREAMING, NO_DAC = ETA_ST_NO_DAC };
 static const char *const stname[] = { "UNPAIRED", "IDLE", "STREAMING", "NO_DAC" };
 
@@ -36,6 +37,8 @@ static struct {
     eta_caps caps;
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
     uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try, next_outputs;
+    bool dac_open;                  /* the sink holds the DAC: from OPEN until DAC_RELEASE_NS after the stream */
+    uint64_t idle_at;               /* when the last stream ended */
     uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
     uint64_t outputs_hash;   /* the devices CAPS OUTPUTS listed last: a DAC plugged in or out changes it */
     uint64_t rate_packets, rate_bytes;
@@ -90,6 +93,7 @@ static uint8_t out[ETA_MAX_PACKET];
 static void go(enum st n)
 {
     if (n != h.st) fprintf(stderr, "eta-rx: %s -> %s\n", stname[h.st], stname[n]);
+    if (h.st == STREAMING && n != STREAMING) h.idle_at = rx_mono();
     h.st = n;
 }
 
@@ -385,6 +389,17 @@ static void heard_hello(int i, const rx_addr *src, const uint8_t *id, const uint
     }
 }
 
+/* The DAC is gone, or another program on this machine (AirPlay, Roon...) has it (SPEC 12.2: DAC lost).
+ * The main loop looks for it every second and sends CAPS when it is back: senders wait for that. */
+static void dac_lost(void)
+{
+    if (h.st == STREAMING) end_stream_idle();
+    h.caps.n = 0;
+    h.next_dac_try = rx_mono() + 1000 * MS;
+    go(NO_DAC);
+    caps_to_all();
+}
+
 static void on_open(const eta_tlv_index *t, const rx_addr *src)
 {
     if (!t->v[ETA_TAG_GENERATION] || t->n[ETA_TAG_GENERATION] != 2 || !t->v[ETA_TAG_FORMAT] || t->n[ETA_TAG_FORMAT] != 1 ||
@@ -410,7 +425,12 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
         return;
     }
     int e = rx.sink->open(0, f, rate);
-    if (e) { send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format"); return; }
+    h.dac_open = e == 0;
+    if (e) {
+        send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format");
+        if (e == ETA_ERR_NO_DAC) dac_lost();
+        return;
+    }
     uint8_t dacs = 1;   /* revision 1.10: the follower DACs that take this format too; the others sit this stream out */
     for (int d = 1; d < rx.ndev; d++) {
         if (rx.sink->open(d, f, rate) == 0) dacs |= (uint8_t)(1u << d);
@@ -814,6 +834,12 @@ static int build_outputs(char *o, size_t cap)
     return (int)n;
 }
 
+static void release_dacs(void)
+{
+    for (int d = 0; d < RX_MAX_DACS; d++) rx.sink->close(d);
+    h.dac_open = false;
+}
+
 /* Switch DACs: stop the stream, release the old devices, probe the new leader,
  * tell the sender its new formats (SPEC 7.3: CAPS whenever formats change).
  * From the status socket (`output <id> ...`) or a sender's SET (SPEC 7.4). Revision 1.10:
@@ -835,7 +861,7 @@ static const char *apply_output(char ids[][64], int n)
         nanosleep(&ts, NULL);
     }
     if (h.st == STREAMING) go(IDLE);
-    for (int d = 0; d < RX_MAX_DACS; d++) rx.sink->close(d);
+    release_dacs();
     char line[RX_MAX_DACS * 64] = "";
     for (int j = 0; j < n; j++) {
         snprintf(rx.dev[j], sizeof rx.dev[j], "%s", ids[j]);
@@ -1085,6 +1111,11 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             fprintf(stderr, "eta-rx: no audio for 2 s\n");
             set_cfg(false, false, c.gen, c.fmt, c.rate);
             go(IDLE);
+        }
+        /* Let other players on this machine use the DAC between streams; every OPEN opens it afresh anyway. */
+        if (!rx.hog && h.dac_open && h.st != STREAMING && (int64_t)(now - h.idle_at) > (int64_t)DAC_RELEASE_NS) {
+            release_dacs();
+            fprintf(stderr, "eta-rx: idle: DAC released\n");
         }
         /* signed, like T_IDLE above: a SYNC handled after `now` was read stamps target_at later than it */
         if (c.has_target && (int64_t)(now - h.target_at) > (int64_t)(2000 * MS)) {   /* the sender stopped sending SYNC: we lead, or play alone */

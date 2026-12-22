@@ -79,6 +79,11 @@ Announce this receiver with DNS-SD
 .RB ( _eta._udp ,
 through avahi-daemon).
 .TP
+.BR hog " (off)"
+Keep the DAC open between streams, from the first one on, so that no other player on this
+machine can take it.
+Off: let go of it 5 seconds after a stream ends.
+.TP
 .BR remote_control " (on)"
 Let paired senders change
 .B buffer_ms

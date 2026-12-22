@@ -229,6 +229,7 @@ extern struct rx {
     char busy_reason[32];      /* the first failed busy-mode check, or SCHED_FIFO; "" while busy */
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */
     _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
+    bool hog;                  /* config hog: keep the DAC between streams */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */
     double sim_ppm[RX_MAX_DACS];   /* config sim_ppm: one simulated DAC per value (--no-alsa) */
     bool dac_quiet_start;      /* config dac_quiet_start: followers start on silence, then join aligned */
