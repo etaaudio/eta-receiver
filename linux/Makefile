@@ -32,6 +32,10 @@ eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
 eta-send/eta-send: $(SEND_SRC) $(SEND_LINUX) $(wildcard eta-send/*.h) $(wildcard $(COMMON)/*.h)
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $(SEND_SRC) $(SEND_LINUX) -o $@ -lm -lasound -lpthread
 
+# tests/ci_loopback.sh "rate": --driver with a pretend sound device
+eta-send/eta-send-stub: eta-send/eta-send ../tests/stub_drv.c
+	$(CC) $(CFLAGS) $(ETA_FLAGS) $(SEND_SRC) ../tests/stub_drv.c $(filter-out eta-send/source_aloop.c,$(SEND_LINUX)) -o $@ -lm -lpthread
+
 # macOS: the same sender over BPF (M0 test a). make -C linux eta-send-mac; run with sudo.
 eta-send-mac: $(subst net_tx.c,net_tx_bpf.c,$(SEND_SRC)) eta-send/net_tx.h
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I../common $(subst net_tx.c,net_tx_bpf.c,$(SEND_SRC)) -o eta-send/eta-send-mac
@@ -69,6 +73,6 @@ install: all
 	[ ! -e /run/eta-rx.enable ] || { rm -f /run/eta-rx.enable; systemctl enable --now eta-rx; }
 
 clean:
-	rm -f eta-send/eta-send eta-send/eta-send-mac eta-rx/eta-rx eta-hwstamp ../tools/eta-mkfile
+	rm -f eta-send/eta-send eta-send/eta-send-stub eta-send/eta-send-mac eta-rx/eta-rx eta-hwstamp ../tools/eta-mkfile
 
 .PHONY: all test install clean eta-send-mac
