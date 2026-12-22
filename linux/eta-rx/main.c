@@ -82,15 +82,13 @@ static bool busy_checks(int cpu)
         fprintf(stderr, "eta-rx: poll_cpu %d is not isolated (add isolcpus=%d nohz_full=%d rcu_nocbs=%d to the boot line)\n", cpu, cpu, cpu, cpu);
         FAIL("poll_cpu not isolated");
     }
-    /* Without nohz_full on poll_cpu (Raspberry Pi's RT kernel is built without it) the core's
-     * kernel threads still need turns there; the polling thread at 80 would starve them and RCU
-     * would stall the system. eta-tune raises them above 80 and writes "cpu<N>" here. */
-    if (!read_line("/sys/devices/system/cpu/nohz_full", buf, sizeof buf) || !in_cpulist(buf, cpu)) {
-        int k = -1;
-        if (!read_line("/run/eta-rx/kthreads", buf, sizeof buf) || sscanf(buf, "cpu%d", &k) != 1 || k != cpu) {
-            fprintf(stderr, "eta-rx: poll_cpu %d is not nohz_full and its kernel threads weren't raised above the polling thread (eta-tune does it)\n", cpu);
-            FAIL("kernel threads");
-        }
+    /* The core's own kernel threads still need turns there, with nohz_full too; the polling thread
+     * at 80 would starve them and RCU would stall the system. eta-tune raises them above 80 and
+     * writes "cpu<N>" here. */
+    int k = -1;
+    if (!read_line("/run/eta-rx/kthreads", buf, sizeof buf) || sscanf(buf, "cpu%d", &k) != 1 || k != cpu) {
+        fprintf(stderr, "eta-rx: poll_cpu %d's kernel threads weren't raised above the polling thread (eta-tune does it)\n", cpu);
+        FAIL("kernel threads");
     }
     int maj = 0, min = 0;
     sscanf(u.release, "%d.%d", &maj, &min);

@@ -44,31 +44,28 @@ if [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 12 ]; }; then
     fi
 fi
 
-# 2b. Without nohz_full on the polling core (Raspberry Pi's RT kernel is built without it), the
-#     core's own kernel threads still need short turns there. At priority 1 they starve under
-#     eta-rx's polling thread (SCHED_FIFO 80) and RCU stalls the whole system, so they go to 81.
-#     eta-rx refuses busy mode on such a kernel unless /run/eta-rx/kthreads says this was done.
+# 2b. The polling core's own kernel threads still need short turns there. At priority 1 they
+#     starve under eta-rx's polling thread (SCHED_FIFO 80): RCU stalls and the whole system
+#     freezes, so they go to 81. With nohz_full they rarely run, but one that is starved while
+#     it holds up RCU freezes the system all the same (seen on a Pi 4, kernel 6.18).
+#     eta-rx refuses busy mode unless /run/eta-rx/kthreads says this was done.
 S=${ETA_SYS:-}   # tests point this at a fake /proc and /sys
 in_cpus() {      # in_cpus <cpu> <file holding a cpu list like 1,3-5>
     awk -v c="$1" -F, '{for(i=1;i<=NF;i++){split($i,r,"-"); if(c>=r[1] && c<=(r[2]==""?r[1]:r[2])) f=1}} END{exit !f}' "$2" 2>/dev/null
 }
 rm -f "$S/run/eta-rx/kthreads"
-if in_cpus "$POLL" "$S/sys/devices/system/cpu/nohz_full"; then
-    log "ok: cpu $POLL is nohz_full; its kernel threads stay as they are"
+raised=0 failed=0
+for t in rcuc ktimers irq_work; do
+    pid=$(grep -lx "$t/$POLL" "$S"/proc/[0-9]*/comm 2>/dev/null | head -n 1)
+    pid=${pid%/comm}; pid=${pid##*/}
+    [ -n "$pid" ] || continue
+    if out=$(${ETA_CHRT:-chrt} -f -p 81 "$pid" 2>&1); then log "ok: $t/$POLL -> SCHED_FIFO 81"; raised=$((raised + 1))
+    else log "FAILED: $t/$POLL -> SCHED_FIFO 81: $out"; failed=1; fi
+done
+if [ "$raised" -gt 0 ] && [ "$failed" = 0 ] && [ -d "$S/run/eta-rx" ]; then
+    echo "cpu$POLL" > "$S/run/eta-rx/kthreads" && chmod 644 "$S/run/eta-rx/kthreads"
 else
-    raised=0 failed=0
-    for t in rcuc ktimers irq_work; do
-        pid=$(grep -lx "$t/$POLL" "$S"/proc/[0-9]*/comm 2>/dev/null | head -n 1)
-        pid=${pid%/comm}; pid=${pid##*/}
-        [ -n "$pid" ] || continue
-        if out=$(${ETA_CHRT:-chrt} -f -p 81 "$pid" 2>&1); then log "ok: $t/$POLL -> SCHED_FIFO 81"; raised=$((raised + 1))
-        else log "FAILED: $t/$POLL -> SCHED_FIFO 81: $out"; failed=1; fi
-    done
-    if [ "$raised" -gt 0 ] && [ "$failed" = 0 ] && [ -d "$S/run/eta-rx" ]; then
-        echo "cpu$POLL" > "$S/run/eta-rx/kthreads" && chmod 644 "$S/run/eta-rx/kthreads"
-    else
-        log "cpu $POLL is not nohz_full and its kernel threads weren't raised; eta-rx will refuse busy mode"
-    fi
+    log "cpu $POLL's kernel threads weren't raised; eta-rx will refuse busy mode"
 fi
 
 # 3-4. The network card's and the DAC's interrupts on irq_cpu, irqbalance stopped so they stay

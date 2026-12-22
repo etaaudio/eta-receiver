@@ -26,7 +26,7 @@ cat > "$S/proc/interrupts" <<'X'
  38:    1532788          0          0          0  BRCM STB PCIe MSI 524288 Edge      xhci_hcd
 X
 printf 'interface = eth0\nalsa_device = hw:CARD=E2,DEV=0\npoll_cpu = 3\nirq_cpu = 2\n' > "$T/pi4.conf"
-# Raspberry Pi's RT kernel: no nohz_full, so core 3's kernel threads go above the polling thread.
+# Core 3's kernel threads go above the polling thread: without nohz_full (Raspberry Pi's RT kernel) and with it.
 mkdir -p "$S/run/eta-rx" "$S/sys/devices/system/cpu" "$S/proc/44" "$S/proc/45" "$S/proc/9"
 echo rcuc/3 > "$S/proc/44/comm"; echo ktimers/3 > "$S/proc/45/comm"; echo rcuc/2 > "$S/proc/9/comm"
 printf '#!/bin/sh\necho "$*" >> %s/chrt\n' "$T" > "$T/chrt.sh"; chmod +x "$T/chrt.sh"
@@ -35,10 +35,10 @@ ok "rcuc/3 raised" "ok: rcuc/3 -> SCHED_FIFO 81"
 ok "ktimers/3 raised" "ok: ktimers/3 -> SCHED_FIFO 81"
 is "only core 3's threads" "$T/chrt" "$(printf -- '-f -p 81 44\n-f -p 81 45')"
 is "recorded for eta-rx" "$S/run/eta-rx/kthreads" cpu3
-echo 3 > "$S/sys/devices/system/cpu/nohz_full"; rm "$T/chrt"
+echo 3 > "$S/sys/devices/system/cpu/nohz_full"; rm "$T/chrt" "$S/run/eta-rx/kthreads"
 ETA_CHRT=$T/chrt.sh ETA_SYS=$S sh linux/eta-tune "$T/pi4.conf" > "$T/out" 2>&1
-ok "nohz_full: threads left alone" "ok: cpu 3 is nohz_full"
-if [ -e "$T/chrt" ] || [ -e "$S/run/eta-rx/kthreads" ]; then echo "FAILED: nohz_full still raised threads"; fail=1; else echo "ok: nothing raised"; fi
+is "nohz_full: raised too" "$T/chrt" "$(printf -- '-f -p 81 44\n-f -p 81 45')"
+is "nohz_full: recorded for eta-rx" "$S/run/eta-rx/kthreads" cpu3
 ok "Pi 4 eth0 by name" "ok: irq 36 (eth0) -> cpu 2"
 ok "Pi 4 eth0 second line" "ok: irq 37 (eth0) -> cpu 2"
 is "irq 36 moved" "$S/proc/irq/36/smp_affinity_list" 2
