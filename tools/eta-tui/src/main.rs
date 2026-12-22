@@ -653,7 +653,7 @@ fn draw(f: &mut Frame, app: &App) {
         let o = app.other();
         let next = if app.sender() { "The next receiver to answer HELLO pairs." } else { "The next sender to say HELLO pairs." };
         let what = if app.sender() { format!("the paired {o}") } else { format!("every paired {o}") };
-        popup(f, 64, 5, "Unpair", vec![Line::from(format!("Forget {what}? {next}")), Line::from(""), Line::from("y = unpair, any other key = cancel")]);
+        popup(f, 64, 6, "Unpair", vec![Line::from(format!("Forget {what}? {next}")), Line::from(""), Line::from("y = unpair, any other key = cancel")]);
     }
 }
 
