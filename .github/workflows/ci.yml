@@ -8,12 +8,15 @@ on:
   pull_request:
     paths-ignore: ["**.md"]
   workflow_dispatch:
+  workflow_call:   # update-parts.yml tests a newer part with it
+    inputs:
+      ref: { type: string }
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,7 +29,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-        with: { submodules: recursive }
+        with: { submodules: recursive, ref: '${{ inputs.ref }}' }
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev shellcheck
       - run: make -C linux
       - run: sh tests/run.sh
