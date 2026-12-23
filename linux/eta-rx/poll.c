@@ -234,7 +234,7 @@ static int64_t output_cycle(uint64_t now)
     bool follow = p.cfg.has_target && p.cfg.accepting;
     if (!p.running) {
         uint32_t level = level_us();
-        uint32_t fill = US_FRAMES(eta_alsa_fill_us(level));
+        uint32_t fill = rx.sink->fill_ms ? US_FRAMES(rx.sink->fill_ms(level / 1000) * 1000) : US_FRAMES(eta_alsa_fill_us(level));
         int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : US_FRAMES(level);
         int64_t have = ring_ahead(&rx.ring) + (follow ? fill : 0);   /* a follower's lag counts what it queues too */
         if (follow && need < fill) need = fill;

@@ -145,8 +145,9 @@ typedef struct {
     void     (*start)(int d);                            /* poll */
     void     (*stop)(int d);                             /* poll: after underrun or drain */
     void     (*close)(int d);                            /* helper: release the device (switching DACs) */
+    uint32_t (*fill_ms)(uint32_t buffer_ms);             /* poll: ms to keep queued; NULL: eta_alsa_fill_ms */
 } sink_ops;
-extern const sink_ops sim_sink, alsa_sink;
+extern const sink_ops sim_sink, alsa_sink, usb_sink;   /* usb_sink: usb_out.c, passes on to alsa_sink what it can't drive */
 /* --no-alsa only, poll thread: frames DAC d played (fractional) at CLOCK_MONOTONIC_RAW *raw_ns, and frames
  * written, so the exact wire position playing is its cursor - written + played (the CI sync check). */
 double sim_played(int d, uint64_t *raw_ns, uint64_t *written);
@@ -155,6 +156,9 @@ double sim_played(int d, uint64_t *raw_ns, uint64_t *written);
  * replugging ("hw:CARD=E2,DEV=0"), unlike card numbers. */
 typedef struct { char id[48]; char name[80]; int card; } rx_output;
 int alsa_outputs(rx_output *out, int max);
+bool usb_held(rx_output *o);   /* usb_out.c: ETA drives the DAC itself; o (may be NULL): which */
+bool usb_lost(void);           /* the DAC ETA holds takes no more sound: let go of it (dac_lost) */
+uint32_t usb_bad(void);        /* packets the USB controller or DAC reported as failed */
 
 /* ---- verify.c ---- */
 typedef struct {

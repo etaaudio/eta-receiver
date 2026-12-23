@@ -62,4 +62,33 @@ ETA_SYS=$S sh linux/eta-tune "$T/pc.conf" > "$T/out" 2>&1
 ok "MSI NIC" "ok: irq 51 (enp2s0) -> cpu 0"
 ok "DAC by card number, legacy irq" "ok: irq 60 (DAC 1, 0000:00:14.0) -> cpu 0"
 is "irq 60 moved" "$S/proc/irq/60/smp_affinity_list" 0
+
+# usb_direct: a DAC left without a driver goes back to it, even with the setting off again; with it
+# on, user eta gets the DAC in use and no other.
+S=$T/usb
+for i in 1-1.2:1.0 1-1.2:1.1 1-1.3:1.0 1-1.4:1.0; do mkdir -p "$S/sys/bus/usb/devices/$i"; echo 01 > "$S/sys/bus/usb/devices/$i/bInterfaceClass"; done
+echo 03 > "$S/sys/bus/usb/devices/1-1.4:1.0/bInterfaceClass"   # not sound
+mkdir -p "$S/sys/bus/usb/devices/1-1.3:1.0/driver"             # has its driver
+mkfifo "$S/sys/bus/usb/drivers_probe"                          # a fifo keeps every write
+card() { mkdir -p "$S/proc/asound/card$1"; echo "$2" > "$S/proc/asound/card$1/id"; echo "$3" > "$S/proc/asound/card$1/usbbus"; }
+card 1 E2 001/003; card 2 Max 001/004
+printf '#!/bin/sh\necho "$*" >> %s/chown\n' "$T" > "$T/chown.sh"; chmod +x "$T/chown.sh"
+usb() {   # usb <config lines>
+    printf 'interface = eth0\n%b' "$1" > "$T/usb.conf"
+    : > "$T/chown"; : > "$T/probed"
+    cat <> "$S/sys/bus/usb/drivers_probe" > "$T/probed" & r=$!
+    ETA_CHOWN=$T/chown.sh ETA_SYS=$S sh linux/eta-tune "$T/usb.conf" > "$T/out" 2>&1
+    sleep 0.3; kill $r; wait $r 2>/dev/null
+}
+usb 'usb_direct = off\n'
+is "setting off: DAC without a driver given back" "$T/probed" "$(printf '1-1.2:1.0\n1-1.2:1.1')"
+if grep -q "back to its driver" "$T/out"; then echo "FAILED: says a driver came back when none did"; fail=1; else echo "ok: no driver came: doesn't say so"; fi
+is "setting off: no device handed out" "$T/chown" ""
+usb 'usb_direct = on\nhog = on\nalsa_device = hw:CARD=E2,DEV=0\n'
+is "only the DAC in use for user eta" "$T/chown" "eta $S/dev/bus/usb/001/003"
+usb 'usb_direct = on\nhog = on\nalsa_device = hw:2\n'
+is "by card number" "$T/chown" "eta $S/dev/bus/usb/001/004"
+mkdir -p "$S/var/lib/eta-rx"; printf 'hw:CARD=Max,DEV=0' > "$S/var/lib/eta-rx/output"
+usb 'usb_direct = on\nhog = on\nalsa_device = hw:CARD=E2,DEV=0\n'
+is "the DAC chosen in eta-tui" "$T/chown" "eta $S/dev/bus/usb/001/004"
 exit $fail

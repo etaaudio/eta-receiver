@@ -206,7 +206,8 @@ int alsa_outputs(rx_output *o, int max)
         }
         snd_ctl_close(ctl);
     }
+    if (n < max && usb_held(&o[n])) n++;
     return n;
 }
 
-const sink_ops alsa_sink = { "alsa", caps, open_, stop, delay, fill, start, stop, close_ };
+const sink_ops alsa_sink = { "alsa", caps, open_, stop, delay, fill, start, stop, close_, NULL };

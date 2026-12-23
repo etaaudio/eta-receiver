@@ -215,6 +215,32 @@ cp "$T/f12/root/etc/passwd" "$T/m1/root/etc/passwd"
 run m1 receiver --reconfigure --yes
 if echo "$OUT" | grep -q usermod; then echo "FAIL: usermod without --firstboot or SUDO_USER"; fails=$((fails + 1)); else echo "ok: no usermod without --firstboot or SUDO_USER"; fi
 
+# ---- a DAC that eta-rx drives itself (usb_direct) has no sound card: only the headphone jack shows.
+machine u1; port u1 eth0 wired 1 up; card u1 0 DAC "USB-Audio - Some USB DAC" usb
+run u1 receiver --yes
+rm -r "$T/u1/proc/asound/card0"; : > "$T/u1/proc/asound/cards"
+card u1 0 Headphones "bcm2835_headpho - bcm2835 Headphones"
+run u1 check
+expect "check: a missing DAC is missing" "DAC hw:CARD=DAC,DEV=0 isn't present"
+mkdir -p "$T/u1/sys/bus/usb/devices/1-1:1.0" "$T/u1/sys/bus/usb/drivers/usbfs"
+echo 01 > "$T/u1/sys/bus/usb/devices/1-1:1.0/bInterfaceClass"
+ln -s ../../drivers/usbfs "$T/u1/sys/bus/usb/devices/1-1:1.0/driver"
+run u1 check
+expect "check: another program's DAC isn't ours" "DAC hw:CARD=DAC,DEV=0 isn't present"
+printf 'usb_direct = on\nhog = on\n' >> "$T/u1/root/etc/eta-rx.conf"
+run u1 check
+expect "check: a DAC eta-rx drives itself is there" "DAC hw:CARD=DAC,DEV=0, driven by eta-rx directly over USB"
+run u1 receiver --reconfigure --yes
+expect "reconfigure keeps that DAC" '^alsa_device = hw:CARD=DAC,DEV=0$' "$T/u1/root/etc/eta-rx.conf"
+
+machine u2; port u2 eth0 wired 1 up; card u2 0 Headphones "bcm2835_headpho - bcm2835 Headphones"
+cp -R "$T/u1/sys/bus" "$T/u2/sys/"
+run u2 receiver --yes
+expect "a new config while another program holds a DAC: the card there is" '^alsa_device = hw:CARD=Headphones,DEV=0$' "$T/u2/root/etc/eta-rx.conf"
+cp "$T/u1/root/etc/eta-rx.conf" "$T/u2/root/etc/eta-rx.conf"; sed -i.bak 's/^alsa_device.*/alsa_device =/' "$T/u2/root/etc/eta-rx.conf"
+run u2 receiver --reconfigure --yes
+expect "never an empty DAC" '^alsa_device = hw:CARD=Headphones,DEV=0$' "$T/u2/root/etc/eta-rx.conf"
+
 # ---- check: the real-time lines.
 mkdir -p "$T/m2/proc/sys/kernel" "$T/m2/sys/devices/system/cpu"
 echo "#1 SMP PREEMPT_RT Debian 1:6.18.65-1+rpt1" > "$T/m2/proc/sys/kernel/version"

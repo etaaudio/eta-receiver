@@ -79,4 +79,4 @@ static void start(int d) { sim[d].t0 = raw_ns(); sim[d].running = true; }
 static void stop(int d) { sim[d].played_base = (uint64_t)played_at(d, raw_ns()); sim[d].running = false; }
 
 static void close_(int d) { (void)d; }
-const sink_ops sim_sink = { "simulated", caps, open_, reset, delay, fill, start, stop, close_ };
+const sink_ops sim_sink = { "simulated", caps, open_, reset, delay, fill, start, stop, close_, NULL };
