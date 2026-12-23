@@ -72,7 +72,8 @@ fi
 #     still have no driver: give it back to snd-usb-audio first, so it can be found by its card.
 if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
     for i in "$S"/sys/bus/usb/devices/*:*; do
-        [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] && [ ! -e "$i/driver" ] || continue
+        [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] || continue
+        [ ! -e "$i/driver" ] || continue
         echo "${i##*/}" > "$S/sys/bus/usb/drivers_probe" 2>/dev/null && log "ok: ${i##*/} back to its driver"
     done
     for c in "$S"/proc/asound/card*/usbbus; do
