@@ -31,7 +31,9 @@ It opens the DAC for a stream and lets go of it 5 seconds after the stream ends,
 players on the same machine can use it in between; with
 .B hog = on
 it keeps it.
-It pairs with the first sender it hears and keeps that pairing in its state directory.
+It pairs with every sender it hears, up to 8, or with
+.B pair_all = off
+only with the first, and keeps the pairings in its state directory.
 .PP
 It normally runs as the
 .B eta-rx

@@ -221,12 +221,19 @@ static void note_delay(uint64_t now, int64_t d)
     p.d_played = (double)rx.ring.base - (double)d;
 }
 
+/* A level under 10 ms holds two sends at least: a sender with a longer cycle would run it dry at every one. */
+static uint32_t level_us(void)
+{
+    uint32_t b = atomic_load_explicit(&rx.buffer_us, memory_order_relaxed), c = 2 * atomic_load_explicit(&rx.cycle_us, memory_order_relaxed);
+    return b > c ? b : c;
+}
+
 static int64_t output_cycle(uint64_t now)
 {
     if (!p.cfg.open) return 0;
     bool follow = p.cfg.has_target && p.cfg.accepting;
     if (!p.running) {
-        uint32_t level = atomic_load_explicit(&rx.buffer_us, memory_order_relaxed);
+        uint32_t level = level_us();
         uint32_t fill = US_FRAMES(eta_alsa_fill_us(level));
         int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : US_FRAMES(level);
         int64_t have = ring_ahead(&rx.ring) + (follow ? fill : 0);   /* a follower's lag counts what it queues too */
@@ -283,7 +290,7 @@ static int64_t output_cycle(uint64_t now)
         }
     }
     if (now < p.trim_until) {
-        int64_t level = US_FRAMES(atomic_load_explicit(&rx.buffer_us, memory_order_relaxed)), over = d + ring_ahead(&rx.ring) - level;
+        int64_t level = US_FRAMES(level_us()), over = d + ring_ahead(&rx.ring) - level;
         if (over > level / 2) ring_take(&rx.ring, NULL, (uint32_t)over & ~1u);   /* more than one send's worth: the backlog */
     }
     int64_t want = (int64_t)p.fill - d;

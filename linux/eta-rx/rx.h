@@ -229,6 +229,7 @@ extern struct rx {
     char busy_reason[32];      /* the first failed busy-mode check, or SCHED_FIFO; "" while busy */
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */
     _Atomic uint32_t buffer_us;   /* the buffer level (SPEC 1.4, 1.12): config buffer_ms, or `buffer <ms>` */
+    _Atomic uint32_t cycle_us;    /* the stream's send cycle */
     bool pair_all;                /* config: any sender that says HELLO pairs, up to RX_MAX_PEERS */
     bool hog;                  /* config hog: keep the DAC between streams */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */

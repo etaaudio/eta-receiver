@@ -155,7 +155,7 @@ fn fit_warning(us: u32, cycle_us: u32, min_us: u32) -> Option<(String, bool)> {
 
 /// The buffer as a row of sends, with its samples below: green when they fit evenly, the cut one in yellow.
 fn buffer_view(us: u32, cycle_us: u32, min_us: u32) -> Vec<Line<'static>> {
-    const W: u32 = 80;
+    const W: u32 = 64;   // with its label, inside an 80-column terminal
     let (cycle, grey) = (cycle_us.max(1), Style::default().fg(Color::DarkGray));
     let block = cycle * block_sends(us, cycle);
     let warn = fit_warning(us, cycle, min_us);
@@ -1028,9 +1028,11 @@ fn draw_browser(f: &mut Frame, b: &files::Browser) {
 fn popup(f: &mut Frame, w: u16, h: u16, title: &str, lines: Vec<Line<'static>>) {
     let a = f.area();
     let (w, h) = (w.min(a.width), h.min(a.height));
+    let need: usize = lines.iter().map(|l| l.width().div_ceil(usize::from(w.saturating_sub(2)).max(1)).max(1)).sum();   // wrapped lines count
+    let h = h.max(need as u16 + 2).min(a.height);
     let r = Rect { x: a.x + (a.width - w) / 2, y: a.y + (a.height - h) / 2, width: w, height: h };
     f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed(title)), r);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }).block(boxed(title)), r);
 }
 
 fn draw_picker(f: &mut Frame, p: &Picker) {
@@ -1108,7 +1110,7 @@ fn draw_buffer_pick(f: &mut Frame, app: &App, sel: u32) {
     let cycle = app.cycle_us();
     let rows = app.buffer_rows(sel);
     let at = rows.iter().position(|r| r.0 == sel).unwrap_or(0);
-    let show = usize::from(f.area().height.saturating_sub(12)).clamp(3, rows.len().max(3));   // what the picture and the notes leave
+    let show = usize::from(f.area().height.saturating_sub(15)).clamp(3, rows.len().max(3));   // what the picture and the notes leave
     let first = at.saturating_sub(show / 2).min(rows.len().saturating_sub(show));
     let mut lines = Vec::new();
     for (us, note) in rows.into_iter().skip(first).take(show) {
@@ -1475,5 +1477,26 @@ mod tests {
         }
         assert_eq!((ms(1500), ms(20_000)), ("1.5".into(), "20".into()));
         assert!(BUFFERS.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    /// The verdict and the keys stay on an 80 x 24 terminal, whatever size and cycle.
+    #[test]
+    fn pickers_fit_80_columns() {
+        let mut app = App {
+            socket: String::new(), status: Err(String::new()), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
+            cycle_pick: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
+        };
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        for (i, (cycle, _)) in CYCLES.iter().enumerate() {
+            app.status = Ok(serde_json::json!({ "role": "sender", "cycle_us": cycle, "cycle_setting_us": cycle, "buffer_ms": 20, "buffer_min_ms": 1, "packets_per_cycle": 2 }));
+            let mut check = |app: &App, buffer: Option<u32>| {
+                t.draw(|f| if let Some(us) = buffer { draw_buffer_pick(f, app, us) } else { draw_cycle_pick(f, app, i) }).unwrap();
+                let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+                assert!(s.contains("Esc close"), "keys, {cycle} us, {buffer:?}");
+                assert!(s.contains('✓') || s.contains("Uneven:") || s.contains("Too small") || s.contains('⚠'), "verdict, {cycle} us, {buffer:?}");
+            };
+            check(&app, None);
+            for (us, _) in BUFFERS { check(&app, Some(us)); }
+        }
     }
 }

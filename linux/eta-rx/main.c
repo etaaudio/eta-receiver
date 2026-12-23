@@ -211,8 +211,20 @@ int main(int argc, char **argv)
     rx.ifname = conf[K_IFACE].value;
     rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;
     rx.remote_control = strcmp(conf[K_REMOTE].value, "off") != 0;
-    rx.pair_all = strcmp(conf[K_PAIRALL].value, "off") != 0;
+    if (strcmp(conf[K_PAIRALL].value, "on") && strcmp(conf[K_PAIRALL].value, "off")) {   /* a mistyped "off" must not mean on */
+        fprintf(stderr, "eta-rx: pair_all must be on or off\n");
+        return 2;
+    }
+    rx.pair_all = !strcmp(conf[K_PAIRALL].value, "on");
+    fprintf(stderr, "eta-rx: %s\n", rx.pair_all ? "pairs every sender that asks (pair_all = off: only the first)" : "pairs only the first sender by itself");
     uint32_t bus = eta_buffer_parse(conf[K_BUFFER].value);
+    if (!bus) {   /* up to 0.4.8 "50ms", "20.5" and "50 # cable" meant 50, 20 and 50: an update must not stop the receiver */
+        long old = strtol(conf[K_BUFFER].value, NULL, 10);
+        if (old >= ETA_BUFFER_MIN_MS && old <= ETA_BUFFER_MAX_MS) {
+            bus = (uint32_t)old * 1000;
+            fprintf(stderr, "eta-rx: buffer_ms: read \"%s\" as %ld\n", conf[K_BUFFER].value, old);
+        }
+    }
     if (!bus) {
         fprintf(stderr, "eta-rx: buffer_ms must be %d..%d, or 1 to 10 in busy mode\n", ETA_BUFFER_MIN_MS, ETA_BUFFER_MAX_MS);
         return 1;

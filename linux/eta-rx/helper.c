@@ -468,6 +468,7 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
     h.s_max_packet = mp;
     h.s_ppc = ppc;
     h.s_cycle_us = cyc;
+    atomic_store(&rx.cycle_us, cyc);
     set_cfg(true, true, gen, f, rate);
     fprintf(stderr, "eta-rx: stream %u: format 0x%02x at %u Hz, max_packet %u, %u packets per %u us cycle\n", gen, f, rate, mp, ppc, cyc);
     go(STREAMING);

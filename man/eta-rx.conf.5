@@ -55,8 +55,15 @@ Kernel 6.12 and later: fair-server runtime on
 in ns.
 Unset leaves the kernel default.
 .TP
+.BR pair_all " (on)"
+Pair every sender that asks, up to 8.
+.B off
+pairs only the first; the others wait until you or a paired sender lets them in.
+Off is safer on a network you share: a paired sender can interrupt the music.
+Senders already paired stay paired until you unpair them.
+.TP
 .BR buffer_ms " (50)"
-Buffer level, 10 to 500 ms.
+Buffer level, 10 to 500 ms; in busy mode from 1 ms.
 Larger rides out network stalls (Wi-Fi); smaller lowers latency.
 Below about 30 needs
 .BR "mode = busy" .
