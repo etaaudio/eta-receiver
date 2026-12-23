@@ -114,6 +114,16 @@ static void whole_dac(void)
     static const uint32_t rates[] = { 44100, 192000, 705600, 768000 }, buffers[] = { 10, 20, 50 };
     for (int i = 0; i < 4; i++) for (int k = 0; k < 3; k++) for (int b = 0; b < 3; b++) for (int ppm = -300; ppm <= 300; ppm += 300)
         play(fmts[k], rates[i], buffers[b], ppm);
+    /* it asks for twice the rate: played as before, and said once */
+    assert(!(usb_sink.open)(0, ETA_FMT_S32_LE, 48000));
+    ring_reset(&rx.ring, ETA_FMT_S32_LE, 48000);
+    asks = 2 * 48000 * 65536ull / 8000;
+    usb_sink.fill(0, &rx.ring, 576);
+    usb_sink.start(0);
+    now_ns += 40000000;
+    usb_sink.delay(0, NULL);
+    assert(u.odd_fb && u.d.fb == 48000 * 65536ull / 8000 && !usb_lost() && !u.odd_fb);
+    usb_sink.stop(0);
     assert(!alsa_opened && !usb_bad());
     usb_sink.close(0);
     assert(!u.direct && given_back == 2);
