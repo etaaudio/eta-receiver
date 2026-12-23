@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_PAIRALL, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -37,6 +37,7 @@ static eta_conf_kv conf[K_N] = {
     [K_REMOTE] = { "remote_control", "", "on" },   /* SPEC 7.4: paired senders may change buffer and device */
     [K_DACLAT] = { "dac_latency_us", "", "0" },    /* SPEC 10.3: the DAC's latency past the driver, for group sync */
     [K_LABEL] = { "dac_label", "", "" },
+    [K_PAIRALL] = { "pair_all", "", "on" },   /* revision 1.12: every sender that says HELLO pairs, not only the first */
     [K_HOG] = { "hog", "", "off" },   /* on: keep the DAC open between streams, so no other player can take it */
     [K_QUIET] = { "dac_quiet_start", "", "on" },   /* revision 1.10: follower DACs start on 100 ms of silence */   /* the DAC's name for senders, e.g. the DAC behind an S/PDIF output */
 };
@@ -210,12 +211,13 @@ int main(int argc, char **argv)
     rx.ifname = conf[K_IFACE].value;
     rx.dnssd = strcmp(conf[K_DNSSD].value, "off") != 0;
     rx.remote_control = strcmp(conf[K_REMOTE].value, "off") != 0;
-    long bms = strtol(conf[K_BUFFER].value, NULL, 10);
-    if (bms < ETA_BUFFER_MIN_MS || bms > ETA_BUFFER_MAX_MS) {
-        fprintf(stderr, "eta-rx: buffer_ms must be %d..%d\n", ETA_BUFFER_MIN_MS, ETA_BUFFER_MAX_MS);
+    rx.pair_all = strcmp(conf[K_PAIRALL].value, "off") != 0;
+    uint32_t bus = eta_buffer_parse(conf[K_BUFFER].value);
+    if (!bus) {
+        fprintf(stderr, "eta-rx: buffer_ms must be %d..%d, or 1 to 10 in busy mode\n", ETA_BUFFER_MIN_MS, ETA_BUFFER_MAX_MS);
         return 1;
     }
-    atomic_store(&rx.buffer_ms, (uint32_t)bms);   /* a `buffer` command's saved choice overrides it (helper.c) */
+    atomic_store(&rx.buffer_us, bus);   /* a `buffer` command's saved choice overrides it (helper.c) */
     rx.sink = no_alsa ? &sim_sink : &alsa_sink;
 
     /* Allocate everything, then lock it in memory: the polling thread never faults. */

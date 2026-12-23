@@ -228,7 +228,8 @@ extern struct rx {
     enum rx_mode { MODE_SLEEP, MODE_BUSY, MODE_AUTO } mode;   /* config mode; busy is whether busy mode runs */
     char busy_reason[32];      /* the first failed busy-mode check, or SCHED_FIFO; "" while busy */
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */
-    _Atomic uint32_t buffer_ms;   /* the buffer level (SPEC 1.4 BUFFER_MS): config buffer_ms, or `buffer <ms>` */
+    _Atomic uint32_t buffer_us;   /* the buffer level (SPEC 1.4, 1.12): config buffer_ms, or `buffer <ms>` */
+    bool pair_all;                /* config: any sender that says HELLO pairs, up to RX_MAX_PEERS */
     bool hog;                  /* config hog: keep the DAC between streams */
     bool remote_control;       /* config remote_control: paired senders may SET buffer and device (SPEC 7.4) */
     double sim_ppm[RX_MAX_DACS];   /* config sim_ppm: one simulated DAC per value (--no-alsa) */

@@ -74,21 +74,38 @@ struct Picker {
     confirm: Option<String>, // interface awaiting a y/n (Wi-Fi)
 }
 
-/// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4): a row per preset.
-const BUFFERS: [(u32, &str); 9] = [
-    (10, "lowest latency: needs busy mode on a PREEMPT_RT kernel"),
-    (20, "very low: real-time kernel recommended"),
-    (30, "low: wired, a quiet receiver"),
-    (50, "default: a direct cable"),
-    (100, "a busy wired network"),
-    (150, ""),
-    (200, "Wi-Fi"),
-    (300, "weak Wi-Fi"),
-    (500, "most robust, half a second behind"),
+/// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4, 1.12): a row per preset, in us.
+/// The sizes named in samples count them at 44.1 or 48 kHz; 2 and 4 times the rate plays 2 and 4 times as many in the
+/// same time. From 10 ms up a level is whole ms and each named size is a whole number of sends at every cycle in CYCLES.
+/// All are listed; one the receiver (`buffer_min_ms`) or the cycle can't do says why, and Enter doesn't take it.
+const BUFFERS: [(u32, &str); 22] = [
+    (350, "may click: fastest, with 0.125 ms sends"),
+    (400, "may click: with 0.125 ms sends"),
+    (500, "may click"),
+    (750, "32 samples, may click"),
+    (1_000, "may click"),
+    (1_500, "64 samples, may click"),
+    (2_000, "may click"),
+    (3_000, "128 samples, may click"),
+    (6_000, "256 samples, may click"),
+    (10_000, "low latency: needs busy mode on a PREEMPT_RT kernel"),
+    (12_000, "512 samples"),
+    (20_000, "very low: real-time kernel recommended"),
+    (24_000, "1,024 samples"),
+    (30_000, "low: wired, a quiet receiver"),
+    (48_000, "2,048 samples"),
+    (50_000, "default: a direct cable"),
+    (96_000, "4,096 samples"),
+    (100_000, "a busy wired network"),
+    (150_000, ""),
+    (200_000, "Wi-Fi"),
+    (300_000, "weak Wi-Fi"),
+    (500_000, "most robust, half a second behind"),
 ];
 
 /// The sender's cycle picker (`cycle <us>`, SPEC 1.6).
-const CYCLES: [(u32, &str); 6] = [
+const CYCLES: [(u32, &str); 7] = [
+    (125, "8,000 cycles/s: only for buffers under 1 ms, twice the load"),
     (250, "4,000 cycles/s: steadiest on a quiet wired link, most load"),
     (500, "2,000 cycles/s: default"),
     (1000, "1,000 cycles/s"),
@@ -96,6 +113,88 @@ const CYCLES: [(u32, &str); 6] = [
     (3000, "333 cycles/s"),
     (4000, "250 cycles/s: Wi-Fi, fewest packets"),
 ];
+
+/// Frames in that time at 44.1 and 48 kHz, to the nearest one: "882 / 960".
+fn samples(us: u32) -> String {
+    let n = |rate: u64| (u64::from(us) * rate + 500_000) / 1_000_000;
+    format!("{} / {}", n(44_100), n(48_000))
+}
+const SAMPLES_NOTE: &str = "Samples at 44.1 / 48 kHz. Twice as many at 88.2 / 96, four times at 176.4 / 192.";
+
+/// The next buffer up or down that is a whole number of send cycles, from the smallest the receiver can do to 500 ms.
+fn buffer_step(us: u32, cycle_us: u32, min_us: u32, up: bool) -> u32 {
+    let ok = |b: &u32| fits(*b, cycle_us) && offered(*b, cycle_us, min_us) && (*b < 10_000 || *b % 1000 == 0);
+    if up { (us / 125 + 1..=4000).map(|n| n * 125).find(ok) } else { (1..us.div_ceil(125)).rev().map(|n| n * 125).find(ok) }.unwrap_or(us)
+}
+fn fits(us: u32, cycle_us: u32) -> bool {
+    us % cycle_us.max(1) == 0
+}
+fn offered(us: u32, cycle_us: u32, min_us: u32) -> bool {
+    us >= min_us && us >= 2 * cycle_us
+}
+/// How many sends one block of the picture stands for: as few as make 40 blocks or less, and a whole number of blocks when
+/// the sends fit evenly.
+fn block_sends(us: u32, cycle_us: u32) -> u32 {
+    let even = fits(us, cycle_us);
+    (1..=us / cycle_us.max(1)).find(|k| us.div_ceil(cycle_us * k) <= 40 && (!even || us / cycle_us % k == 0)).unwrap_or(1)
+}
+
+/// What is wrong with this pair, if anything: the warning in words, and whether it can't work at all.
+fn fit_warning(us: u32, cycle_us: u32, min_us: u32) -> Option<(String, bool)> {
+    if us < min_us {
+        return Some((format!("This receiver can't: its smallest buffer is {} ms. Smaller ones need a receiver in fast mode.", ms(min_us)), true));
+    }
+    if us < 2 * cycle_us {
+        return Some((format!("Too small: it must hold two sends, {} ms or more. Or pick a shorter send cycle.", ms(2 * cycle_us)), true));
+    }
+    if fits(us, cycle_us) { return None; }
+    let (down, up) = (buffer_step(us, cycle_us, min_us, false), buffer_step(us, cycle_us, min_us, true));
+    let near = match (down < us, up > us) { (true, true) => format!("{} or {} ms fits", ms(down), ms(up)), (true, false) => format!("{} ms fits", ms(down)), _ => format!("{} ms fits", ms(up)) };
+    Some((format!("Uneven: {:.1} sends, so the last one is cut. It still plays; {near} evenly.", f64::from(us) / f64::from(cycle_us)), false))
+}
+
+/// The buffer as a row of sends, with its samples below: green when they fit evenly, the cut one in yellow.
+fn buffer_view(us: u32, cycle_us: u32, min_us: u32) -> Vec<Line<'static>> {
+    const W: u32 = 80;
+    let (cycle, grey) = (cycle_us.max(1), Style::default().fg(Color::DarkGray));
+    let block = cycle * block_sends(us, cycle);
+    let warn = fit_warning(us, cycle, min_us);
+    let bad = matches!(warn, Some((_, true)));
+    let at = |c: u32| ((u64::from(c) * 2 + 1) * u64::from(us) / (2 * u64::from(W)) / u64::from(block)) as u32;
+    let whole = us / block;
+    let mut bar = vec![Span::raw("       ")];
+    for c in 0..W {
+        let gap = c + 1 < W && at(c) != at(c + 1);
+        let color = if bad { Color::Red } else if at(c) < whole { Color::Green } else { Color::Yellow };
+        bar.push(Span::styled(if gap { " " } else { "█" }, Style::default().fg(color)));
+    }
+    let scale = |name: &str, rate: u64| {
+        let mut s = format!("{name:<6} 0");
+        for q in 1..=4u64 {
+            let n = ((u64::from(us) * rate * q + 2_000_000) / 4_000_000).to_string();
+            let end = 7 + (W as usize) * q as usize / 4;
+            s += &format!("{n:>w$}", w = end - s.len());
+        }
+        Line::from(Span::styled(s, grey))
+    };
+    let n = block / cycle;
+    let what = if n == 1 { "one send".to_string() } else { format!("{n} sends") };
+    vec![
+        Line::from(Span::styled(format!("{} ms buffer, {} ms send cycle. Each block is {what}: {} samples.", ms(us), ms(cycle), samples(block)), grey)),
+        Line::from(bar),
+        scale("44.1 k", 44_100),
+        scale("48 k", 48_000),
+        match warn {
+            None => Line::from(Span::styled(format!("✓ Even: {} sends fit.", us / cycle), Style::default().fg(Color::Green))),
+            Some((w, no)) => Line::from(Span::styled(format!("⚠ {w}"), Style::default().fg(if no { Color::Red } else { Color::Yellow }))),
+        },
+    ]
+}
+
+/// "1.5", "20"
+fn ms(us: u32) -> String {
+    (f64::from(us) / 1000.0).to_string()
+}
 
 /// The receiver's DAC picker: `outputs`, one row per playback device.
 struct Outputs {
@@ -129,7 +228,7 @@ struct App {
     level: VecDeque<u64>, // buffered / level ms x 10
     picker: Option<Picker>,
     outputs: Option<Outputs>,
-    buffer_pick: Option<usize>,   // receiver: the buffer level picker's selected row
+    buffer_pick: Option<u32>,   // receiver: the buffer level picker's selection, in us
     cycle_pick: Option<usize>,    // sender: the send cycle picker's selected row
     pairing: Option<Pairing>,
     group_pick: Option<group::Pick>,   // sender: the group picker (g)
@@ -141,6 +240,28 @@ struct App {
 }
 
 impl App {
+    /// The sender's cycle; a receiver knows its stream's, else the default.
+    fn cycle_us(&self) -> u32 {
+        self.status.as_ref().ok().and_then(|v| num(v, &["cycle_us"]).or_else(|| num(v, &["stream", "cycle_us"]))).filter(|c| *c >= 125.0).unwrap_or(500.0) as u32
+    }
+
+    /// The receiver's buffer level and the smallest it can do, in us.
+    fn buffer_us(&self) -> (u32, u32) {
+        let get = |k: &str, d: f64| (self.status.as_ref().ok().and_then(|v| num(v, &[k])).unwrap_or(d) * 1000.0).round() as u32;
+        (get("buffer_ms", 50.0), get("buffer_min_ms", 10.0))
+    }
+
+    /// The levels on offer, and the one picked.
+    fn buffer_rows(&self, sel: u32) -> Vec<(u32, &'static str)> {
+        let min = self.buffer_us().1;
+        let mut rows: Vec<_> = BUFFERS.iter().map(|&(us, note)| (us, if us < min { "not with this receiver" } else { note })).collect();
+        if !rows.iter().any(|r| r.0 == sel) {   // stepped to, or set elsewhere
+            rows.push((sel, ""));
+            rows.sort();
+        }
+        rows
+    }
+
     fn sender(&self) -> bool {
         matches!(&self.status, Ok(v) if v.get("role").and_then(Value::as_str) == Some("sender"))
     }
@@ -370,10 +491,13 @@ impl App {
         if let Some(sel) = self.buffer_pick {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.buffer_pick = None,
-                KeyCode::Up | KeyCode::Char('k') => self.buffer_pick = Some(sel.saturating_sub(1)),
-                KeyCode::Down | KeyCode::Char('j') => self.buffer_pick = Some((sel + 1).min(BUFFERS.len() - 1)),
+                KeyCode::Up | KeyCode::Char('k') => self.buffer_pick = Some(self.buffer_rows(sel).iter().rev().map(|b| b.0).find(|us| *us < sel).unwrap_or(sel)),
+                KeyCode::Down | KeyCode::Char('j') => self.buffer_pick = Some(self.buffer_rows(sel).iter().map(|b| b.0).find(|us| *us > sel).unwrap_or(sel)),
+                KeyCode::Left => self.buffer_pick = Some(buffer_step(sel, self.cycle_us(), self.buffer_us().1, false)),
+                KeyCode::Right => self.buffer_pick = Some(buffer_step(sel, self.cycle_us(), self.buffer_us().1, true)),
+                KeyCode::Enter if matches!(fit_warning(sel, self.cycle_us(), self.buffer_us().1), Some((_, true))) => {}   // the picture says why
                 KeyCode::Enter => {
-                    let ms = BUFFERS[sel].0;
+                    let ms = ms(sel);
                     self.buffer_pick = None;
                     let cmd = if self.sender() { format!("rx buffer {ms}") } else { format!("buffer {ms}") };   // the Mac asks the receiver
                     self.run(&cmd, &format!("buffer {ms} ms (the stream restarts at the new level)"));
@@ -463,8 +587,7 @@ impl App {
             }
             KeyCode::Char('o') => self.open_outputs(),   // the receiver's DAC: here, or from the Mac over SET
             KeyCode::Char('b') => {
-                let cur = self.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
-                self.buffer_pick = Some(BUFFERS.iter().position(|b| b.0 >= cur).unwrap_or(1));
+                self.buffer_pick = Some(self.buffer_us().0);
             }
             KeyCode::Char('p') => self.open_pairing(),
             KeyCode::Char('g') if self.sender() => self.open_group(),
@@ -738,7 +861,7 @@ fn draw_receiver(f: &mut Frame, app: &App, v: &Value) {
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
     let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
-    level_gauge(f, gauge, &format!("Buffer (target {target:.0} ms, b to change)"), num(v, &["stream", "buffered_ms"]), target);
+    level_gauge(f, gauge, &format!("Buffer (target {target} ms, b to change)"), num(v, &["stream", "buffered_ms"]), target);
 
     let b: Vec<u64> = app.level.iter().copied().collect();
     f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
@@ -840,7 +963,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     f.render_widget(Paragraph::new(health).wrap(ratatui::widgets::Wrap { trim: true }).block(boxed("Health")), right);
 
     let target = num(v, &["buffer_ms"]).unwrap_or(50.0);
-    level_gauge(f, gauge, &format!("Buffer at receiver (target {target:.0} ms, b to change)"), num(v, &["level_ms"]), target);
+    level_gauge(f, gauge, &format!("Buffer at receiver (target {target} ms{}, b to change)", if fits(app.buffer_us().0, app.cycle_us()) { "" } else { ", ⚠ uneven sends" }), num(v, &["level_ms"]), target);
     if !members.is_empty() {
         group::draw_box(f, grp, &members);
     }
@@ -963,35 +1086,50 @@ fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
     for (i, (us, note)) in CYCLES.iter().enumerate() {
         let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>5} us  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us), base),
+            Span::styled(format!("{} {} {:>5} us  {:>9}  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us, samples(*us)), base),
             Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
+    lines.push(Line::from(""));
+    let (buf, min) = app.buffer_us();
+    lines.extend(buffer_view(buf, CYCLES[sel].0, min));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         match ppc { Some(p) => format!("Now: {p:.0} packet(s) per cycle. Older receivers take only 500 us; ETA falls back."), None => "Older receivers take only 500 us; ETA falls back to it.".into() },
         Style::default().fg(Color::DarkGray))));
+    lines.push(Line::from(Span::styled(SAMPLES_NOTE, Style::default().fg(Color::DarkGray))));
     lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", Style::default().fg(Color::DarkGray))));
     let h = lines.len() as u16 + 2;
-    popup(f, 84, h, "Send cycle", lines);
+    popup(f, 92, h, "Send cycle", lines);
 }
 
-fn draw_buffer_pick(f: &mut Frame, app: &App, sel: usize) {
-    let cur = app.status.as_ref().ok().and_then(|v| num(v, &["buffer_ms"])).unwrap_or(50.0) as u32;
+fn draw_buffer_pick(f: &mut Frame, app: &App, sel: u32) {
+    let (cur, min) = app.buffer_us();
+    let cycle = app.cycle_us();
+    let rows = app.buffer_rows(sel);
+    let at = rows.iter().position(|r| r.0 == sel).unwrap_or(0);
+    let show = usize::from(f.area().height.saturating_sub(12)).clamp(3, rows.len().max(3));   // what the picture and the notes leave
+    let first = at.saturating_sub(show / 2).min(rows.len().saturating_sub(show));
     let mut lines = Vec::new();
-    for (i, (ms, note)) in BUFFERS.iter().enumerate() {
-        let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+    for (us, note) in rows.into_iter().skip(first).take(show) {
+        let on = us == sel;
+        let base = if on { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        let even = fits(us, cycle);
+        let sends = if even { format!("{} sends", us / cycle) } else { "⚠ uneven".into() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>4} ms  ", if i == sel { "▶" } else { "·" }, if *ms == cur { "●" } else { "○" }, ms), base),
-            Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
+            Span::styled(format!("{} {} {:>4} ms  {:>13}  ", if on { "▶" } else { "·" }, if us == cur { "●" } else { "○" }, ms(us), samples(us)), base),
+            Span::styled(format!("{sends:>10}  "), if on || even { base } else { Style::default().fg(Color::Yellow) }),
+            Span::styled(note.to_string(), if on { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Bigger rides out network stalls; smaller lowers latency.",
-                                       Style::default().fg(Color::DarkGray))));
-    lines.push(Line::from(Span::styled("↑↓ move   Enter set (the stream restarts at the new level)   Esc close", Style::default().fg(Color::DarkGray))));
+    lines.extend(buffer_view(sel, cycle, min));
+    let grey = |t: String| Line::from(Span::styled(t, Style::default().fg(Color::DarkGray)));
+    lines.push(Line::from(""));
+    lines.push(grey(format!("Bigger rides out stalls; smaller is quicker. Down to {} ms here{}", ms(min), if min < 10_000 { "; under 10, use a cable." } else { "." })));
+    lines.push(grey("↑↓ move   ←→ one send cycle less or more   Enter set (the stream restarts)   Esc close".into()));
     let h = lines.len() as u16 + 2;
-    popup(f, 84, h, "Buffer level", lines);
+    popup(f, 96, h, "Buffer level", lines);
 }
 
 fn draw_outputs(f: &mut Frame, o: &Outputs) {
@@ -1301,4 +1439,41 @@ fn main() -> std::io::Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_sizes_fit_both_families() {
+        assert_eq!(samples(20_000), "882 / 960");
+        assert_eq!(samples(250), "11 / 12");
+        for (us, note) in BUFFERS {
+            let Some(want) = note.split_once(" samples").map(|n| n.0.replace(',', "").parse::<u64>().unwrap()) else { continue };
+            let have = u64::from(us) * 44_100 / 1_000_000;
+            assert!(have >= want && have * 9 / 10 < want, "{us} us for {want}");
+            assert!(CYCLES.iter().all(|c| fits(us, c.0) || us < 10_000 && c.0 > 250), "{us} us isn't a whole number of every cycle");
+        }
+        let step = |us, cycle, up| buffer_step(us, cycle, 10_000, up);
+        assert_eq!((step(20_000, 3000, true), step(20_000, 3000, false), step(20_000, 250, true)), (21_000, 18_000, 21_000));
+        assert_eq!((step(500_000, 250, true), step(10_000, 4000, false), step(10_000, 250, false)), (500_000, 10_000, 10_000));
+        assert_eq!((buffer_step(10_000, 250, 1000, false), buffer_step(1000, 250, 1000, false), buffer_step(2000, 1000, 1000, false)), (9750, 1000, 2000));
+        assert_eq!((block_sends(24_000, 2000), block_sends(96_000, 250), block_sends(20_000, 3000)), (1, 12, 1));
+        assert!(fit_warning(24_000, 3000, 10_000).is_none());
+        let (w, no) = fit_warning(20_000, 3000, 10_000).unwrap();
+        assert!(!no && w.contains("6.7 sends") && w.contains("18 or 21 ms fits"), "{w}");
+        assert!(fit_warning(1500, 1000, 1000).unwrap().1);
+        assert!(fit_warning(350, 125, 10_000).unwrap().0.contains("smallest buffer is 10 ms"));
+        assert!(fit_warning(350, 250, 350).unwrap().1 && !fit_warning(350, 125, 350).unwrap().1 && fit_warning(375, 125, 350).is_none());
+        for us in [500, 1500, 20_000, 96_000, 500_000] {
+            for (c, _) in CYCLES {
+                let v = buffer_view(us, c, 500);
+                assert!(v.iter().all(|l| l.width() <= 94), "{us} at {c}");
+                assert_eq!(v[1].spans.iter().any(|s| s.style.fg == Some(Color::Yellow)), us >= 2 * c && !fits(us, c), "{us} at {c}");
+            }
+        }
+        assert_eq!((ms(1500), ms(20_000)), ("1.5".into(), "20".into()));
+        assert!(BUFFERS.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 }

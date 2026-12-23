@@ -11,6 +11,8 @@
 static struct {
     rx_cfg cfg;            /* the settings in force */
     bool running;          /* output started */
+    bool ran_dry;   /* stopped by an underrun, not started again yet */
+    uint64_t trim_until;   /* a small buffer just restarted: drop its backlog */
     uint32_t fill;         /* frames to keep queued to the DAC driver: eta_alsa_fill_ms(buffer level) */
     uint32_t counters[6], missing_cycles;
     uint32_t drop_stranger, drop_closed, drop_header, drop_short;
@@ -44,7 +46,7 @@ static struct {
 
 static void stop_follower(int d);
 
-#define MS_FRAMES(ms) ((uint32_t)((uint64_t)p.cfg.rate * (ms) / 1000))
+#define US_FRAMES(us) ((uint32_t)((uint64_t)p.cfg.rate * (us) / 1000000))
 
 static void apply_cfg(void)
 {
@@ -224,13 +226,19 @@ static int64_t output_cycle(uint64_t now)
     if (!p.cfg.open) return 0;
     bool follow = p.cfg.has_target && p.cfg.accepting;
     if (!p.running) {
-        uint32_t level = atomic_load_explicit(&rx.buffer_ms, memory_order_relaxed);
-        uint32_t fill = MS_FRAMES(eta_alsa_fill_ms(level));
-        int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : MS_FRAMES(level);
+        uint32_t level = atomic_load_explicit(&rx.buffer_us, memory_order_relaxed);
+        uint32_t fill = US_FRAMES(eta_alsa_fill_us(level));
+        int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : US_FRAMES(level);
         int64_t have = ring_ahead(&rx.ring) + (follow ? fill : 0);   /* a follower's lag counts what it queues too */
         if (follow && need < fill) need = fill;
         if (p.cfg.accepting && have >= need) {
             if (follow && have > need) ring_take(&rx.ring, NULL, (uint32_t)(have - need));   /* start on the leader's lag */
+            /* Revision 1.12: what came in during the stall that ran a small buffer dry would stay as latency for
+             * minutes (the clock closes 0.5 ms a second at most). The sound broke anyway: go on at the level. A sender
+             * that stalled sends the rest just after: trimmed below, for 100 ms. */
+            else if (p.ran_dry && level < ETA_BUFFER_MIN_MS * 1000 && have > need) ring_take(&rx.ring, NULL, (uint32_t)(have - need) & ~1u);   /* even: DoP pairs */
+            p.trim_until = !follow && p.ran_dry && level < ETA_BUFFER_MIN_MS * 1000 ? now + 100000000ull : 0;
+            p.ran_dry = false;
             p.fill = fill;
             rx.sink->fill(0, &rx.ring, p.fill);
             rx.sink->start(0);
@@ -251,6 +259,7 @@ static int64_t output_cycle(uint64_t now)
     }
     if (d < 0) {                         /* underrun: refill by the start rule; the follower DACs start again with it */
         p.counters[C_UNDERRUN]++;
+        p.ran_dry = true;
         rx.sink->stop(0);
         p.running = false;
         for (int k = 1; k < RX_MAX_DACS; k++) stop_follower(k);
@@ -272,6 +281,10 @@ static int64_t output_cycle(uint64_t now)
             for (int k = 1; k < RX_MAX_DACS; k++) stop_follower(k);
             return 0;
         }
+    }
+    if (now < p.trim_until) {
+        int64_t level = US_FRAMES(atomic_load_explicit(&rx.buffer_us, memory_order_relaxed)), over = d + ring_ahead(&rx.ring) - level;
+        if (over > level / 2) ring_take(&rx.ring, NULL, (uint32_t)over & ~1u);   /* more than one send's worth: the backlog */
     }
     int64_t want = (int64_t)p.fill - d;
     if (want > 0) {

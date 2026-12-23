@@ -41,6 +41,8 @@ static struct {
     const char *name;
     eta_caps caps;
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
+    uint8_t out[RX_MAX_PEERS][ETA_DEVID_LEN];   /* kept_out: the last ones unpaired */
+    int n_out;
     uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try, next_outputs;
     bool dac_open;                  /* the sink holds the DAC: from OPEN until DAC_RELEASE_NS after the stream */
     uint64_t idle_at;               /* when the last stream ended */
@@ -90,6 +92,17 @@ static bool saw(const rx_addr *src, const eta_tlv_index *t)
     memmove(&h.seen[1], &h.seen[0], (size_t)i * sizeof h.seen[0]);   /* move to the front */
     h.seen[0] = e;
     return fresh;
+}
+
+/* The smallest level offered (revision 1.12): 1 ms played clean through ALSA in busy mode on a Pi 4, 0.75 ran dry.
+ * Simulated DACs offer every size, for tests. */
+static uint32_t smallest_us(void) { return rx.sink == &sim_sink ? 350 : rx.busy ? 1000 : ETA_BUFFER_MIN_MS * 1000; }
+
+/* Senders unpaired here one by one: pair_all leaves them out until someone lets them in, or a restart. */
+static bool kept_out(const uint8_t *id)
+{
+    for (int i = 0; id && i < RX_MAX_PEERS; i++) if (!memcmp(h.out[i], id, ETA_DEVID_LEN)) return true;
+    return false;
 }
 
 static uint8_t out[ETA_MAX_PACKET];
@@ -207,9 +220,13 @@ static void send_caps(const rx_addr *dst)
     ADD(ETA_TAG_STATE, &st, 1);
     if (rx.dac_name[0]) ADD(ETA_TAG_DAC_NAME, rx.dac_name, (uint8_t)strlen(rx.dac_name));
     ADD(ETA_TAG_DEVICE_ID, h.devid, ETA_DEVID_LEN);   /* SPEC 11.1: in every CAPS */
-    uint8_t bm[2];
-    eta_put16(bm, (uint16_t)atomic_load(&rx.buffer_ms));
+    uint8_t bm[2], bu[8];
+    uint32_t us = atomic_load(&rx.buffer_us);
+    eta_put16(bm, (uint16_t)(us < 10000 ? 10 : us / 1000));   /* an older sender holds 10 ms, the least it knows */
     ADD(ETA_TAG_BUFFER_MS, bm, 2);   /* SPEC 1.4: the level senders aim for */
+    eta_put32(bu, us);
+    eta_put32(bu + 4, smallest_us());
+    ADD(ETA_TAG_BUFFER_US, bu, 8);   /* revision 1.12 */
     if (rx.sink == &alsa_sink) {   /* SPEC 1.5: the devices a sender may switch to with SET (at most 8, names cut to 40) */
         rx_output o[8];
         uint8_t e[255];
@@ -354,6 +371,7 @@ static int pair(const rx_addr *src, const uint8_t *id, const uint8_t *host, cons
         fprintf(stderr, "eta-rx: paired with %s (%d paired)%s\n", rx_peer_id(src, id != NULL, id, who, sizeof who), h.pt.n,
                 r ? " (could not save pairing)" : "");
     }
+    for (int k = 0; id && k < RX_MAX_PEERS; k++) if (!memcmp(h.out[k], id, ETA_DEVID_LEN)) memset(h.out[k], 0, ETA_DEVID_LEN);
     if (name && name[0]) snprintf(h.pt.p[i].name, sizeof h.pt.p[i].name, "%s", name);
     if (host && (!h.pt.p[i].has_host || memcmp(h.pt.p[i].host, host, ETA_DEVID_LEN))) {
         h.pt.p[i].has_host = true;
@@ -424,7 +442,7 @@ static void on_open(const eta_tlv_index *t, const rx_addr *src)
     for (uint32_t i = 0; i < h.caps.n; i++) listed |= h.caps.e[i].format == f && h.caps.e[i].rate == rate;
     if (!listed || !eta_bytes_per_frame(f)) { send_error(src, ETA_ERR_UNSUPPORTED_FORMAT, "format/rate not in CAPS"); return; }
     if (mp > net_max_packet(&rx.net, src) || mp <= (uint32_t)ETA_AUDIO_HDR + eta_bytes_per_frame(f) ||
-        !eta_cycle_ok(cyc) ||   /* SPEC 1.6: the sender's cycle, 250..4000 us */
+        !eta_cycle_ok(cyc) ||   /* SPEC 1.6: the sender's cycle, 125..4000 us */
         ppc != eta_packets_per_cycle(rate, eta_bytes_per_frame(f), (uint16_t)(mp - ETA_AUDIO_HDR), cyc)) {
         send_error(src, ETA_ERR_BAD_PACKET_SIZE, "max_packet, packets_per_cycle or cycle");
         return;
@@ -460,7 +478,7 @@ ok:
 }
 
 static const char *apply_output(char ids[][64], int n);
-static const char *apply_buffer(long ms);
+static const char *apply_buffer(uint32_t us);
 
 /* Revision 1.8 SET PAIR_ID: a paired sender lets in a sender heard lately, by its DEVICE_ID. */
 static const char *apply_pair(const uint8_t *id, const char *by)
@@ -490,6 +508,10 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
     bool asks = ch.type == ETA_T_HELLO || ch.type == ETA_T_PROBE || ch.type == ETA_T_OPEN;
     bool fresh = ch.type == ETA_T_HELLO && saw(src, &t);
     int same = h.paired && pi < 0 && id ? rx_peers_by_host(&h.pt, host) : -1;
+    if (kept_out(id)) same = -1;
+    if (rx.pair_all && ch.type == ETA_T_HELLO && h.paired && pi < 0 && same < 0 && !kept_out(id)) {   /* revision 1.12 */
+        if ((pi = pair(src, id, host, nm)) >= 0) caps_to_all();
+    }
     if (same >= 0) {   /* revision 1.8: a new sender on a computer already paired pairs by itself (SPEC 11.3) */
         char was[64];
         snprintf(was, sizeof was, "%s", h.pt.p[same].name);
@@ -557,7 +579,8 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
     case ETA_T_SET: {   /* SPEC 7.4: a paired sender changes our buffer level or device */
         if (pi < 0 || !rx.remote_control) break;
         const char *err = NULL;
-        if (t.v[ETA_TAG_BUFFER_MS] && t.n[ETA_TAG_BUFFER_MS] == 2) err = apply_buffer(eta_get16(t.v[ETA_TAG_BUFFER_MS]));
+        if (t.v[ETA_TAG_BUFFER_US] && t.n[ETA_TAG_BUFFER_US] == 4) err = apply_buffer(eta_get32(t.v[ETA_TAG_BUFFER_US]));   /* revision 1.12 */
+        else if (t.v[ETA_TAG_BUFFER_MS] && t.n[ETA_TAG_BUFFER_MS] == 2) err = apply_buffer(eta_get16(t.v[ETA_TAG_BUFFER_MS]) * 1000u);
         if (!err && t.v[ETA_TAG_OUTPUT_ID]) {   /* revision 1.10: up to 4, in order; the first leads */
             char ids[RX_MAX_DACS][64];
             int n = 0;
@@ -667,8 +690,8 @@ static int build_status(char *o, size_t cap)
     size_t n = 0;
     rx_snap s = get_snap();
     rx_cfg c = get_cfg();
-    P("{\"ok\":true,\"version\":1,\"role\":\"receiver\",\"uptime_s\":%.1f,\"state\":\"%s\",\"buffer_ms\":%u,\"name\":", (double)(rx_mono() - h.start_ns) * 1e-9, stname[h.st],
-      (unsigned)atomic_load(&rx.buffer_ms));
+    P("{\"ok\":true,\"version\":1,\"role\":\"receiver\",\"uptime_s\":%.1f,\"state\":\"%s\",\"buffer_ms\":%g,\"buffer_min_ms\":%g,\"name\":", (double)(rx_mono() - h.start_ns) * 1e-9, stname[h.st],
+      atomic_load(&rx.buffer_us) / 1000.0, smallest_us() / 1000.0);
     S(h.name);
     static const char *const modename[] = { [MODE_SLEEP] = "sleep", [MODE_BUSY] = "busy", [MODE_AUTO] = "auto" };
     P(",\"mode\":\"%s\",\"realtime\":%s,\"realtime_reason\":", modename[rx.mode], rx.busy ? "true" : "false");
@@ -898,15 +921,16 @@ static int switch_output(const char *arg, char *o, size_t cap)
 
 /* SPEC 1.4: a new buffer level. Saved; senders hear it in CAPS; a running stream ends
  * (as T_IDLE) so the next one starts at the new level instead of drifting there slowly. */
-static const char *apply_buffer(long ms)
+static const char *apply_buffer(uint32_t us)
 {
-    if (ms < ETA_BUFFER_MIN_MS || ms > ETA_BUFFER_MAX_MS) return "buffer must be 10..500 ms";
-    if ((uint32_t)ms == atomic_load(&rx.buffer_ms)) return NULL;
-    atomic_store(&rx.buffer_ms, (uint32_t)ms);
+    if (us < smallest_us()) return smallest_us() < 10000 ? "this receiver's smallest buffer is 1 ms" : "this receiver's smallest buffer is 10 ms: less needs busy mode";
+    if (us > ETA_BUFFER_MAX_MS * 1000) return "buffer must be at most 500 ms";
+    if (us == atomic_load(&rx.buffer_us)) return NULL;
+    atomic_store(&rx.buffer_us, us);
     char v[16];
-    int n = snprintf(v, sizeof v, "%ld", ms);
+    int n = snprintf(v, sizeof v, "%g", us / 1000.0);
     if (eta_state_save(h.buffer_path, v, (size_t)n)) fprintf(stderr, "eta-rx: could not save the buffer level\n");
-    fprintf(stderr, "eta-rx: buffer level %ld ms\n", ms);
+    fprintf(stderr, "eta-rx: buffer level %g ms\n", us / 1000.0);
     if (h.st == STREAMING) end_stream_idle();
     if (h.paired) caps_to_all();
     return NULL;
@@ -914,9 +938,8 @@ static const char *apply_buffer(long ms)
 
 static int set_buffer(const char *arg, char *o, size_t cap)
 {
-    char *end;
-    long ms = strtol(arg, &end, 10);
-    return ok_reply(o, cap, end == arg || *end ? "buffer must be 10..500 ms" : apply_buffer(ms));
+    uint32_t us = eta_buffer_parse(arg);
+    return ok_reply(o, cap, us ? apply_buffer(us) : "buffer must be 10..500 ms, or 1 to 10 in busy mode (1.5)");
 }
 
 /* Revision 1.10: `latency <id> <us>`, one DAC's latency past its driver (overriding dac_latency_us).
@@ -986,6 +1009,10 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         int i = rx_peers_by_text(&h.pt, cmd + 7);   /* DEVICE_ID hex or address */
         if (i < 0) return ok_reply(o, cap, "not a paired device");
         bool was_active = rx_addr_same(&h.pt.p[i].a, &h.peer);
+        if (h.pt.p[i].has_id) {
+            memcpy(h.out[h.n_out], h.pt.p[i].id, ETA_DEVID_LEN);
+            h.n_out = (h.n_out + 1) % RX_MAX_PEERS;
+        }
         rx_peers_del(&h.pt, i);
         if (save_peers()) return ok_reply(o, cap, "could not save the pairing file");
         fprintf(stderr, "eta-rx: unpaired %s from the status socket (%d paired)\n", cmd + 7, h.pt.n);
@@ -1060,8 +1087,13 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
     ssize_t bl = eta_state_load(h.buffer_path, bv, sizeof bv - 1);
     if (bl > 0) {   /* a level chosen with `buffer` wins over the config file */
         bv[bl] = 0;
-        long ms = strtol(bv, NULL, 10);
-        if (ms >= ETA_BUFFER_MIN_MS && ms <= ETA_BUFFER_MAX_MS) atomic_store(&rx.buffer_ms, (uint32_t)ms);
+        bv[strcspn(bv, "\r\n")] = 0;
+        uint32_t us = eta_buffer_parse(bv);
+        if (us) atomic_store(&rx.buffer_us, us);
+    }
+    if (atomic_load(&rx.buffer_us) < smallest_us()) {   /* e.g. chosen in busy mode, which isn't running now */
+        fprintf(stderr, "eta-rx: a %g ms buffer needs busy mode; using %g\n", atomic_load(&rx.buffer_us) / 1000.0, smallest_us() / 1000.0);
+        atomic_store(&rx.buffer_us, smallest_us());
     }
     char ob[RX_MAX_DACS * 64 + 1], od[RX_MAX_DACS][64];
     ssize_t ol = eta_state_load(h.output_path, ob, sizeof ob - 1);

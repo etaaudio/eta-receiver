@@ -90,9 +90,10 @@ static int open_(int d, eta_format f, uint32_t rate)
     snd_pcm_hw_params_t *p;
     snd_pcm_sw_params_t *sw;
     unsigned period = 5000, buffer = 40000;   /* µs, nearest allowed */
-    if (atomic_load(&rx.buffer_ms) < ETA_LOW_LATENCY_MS) {   /* small buffer: small periods, so less sits in the queue */
-        period = 1000;
-        buffer = 4 * eta_alsa_fill_ms(atomic_load(&rx.buffer_ms)) * 1000;
+    unsigned level = atomic_load(&rx.buffer_us);
+    if (level < ETA_LOW_LATENCY_MS * 1000) {   /* small buffer: small periods, so less sits in the queue */
+        period = level < 3000 ? 250 : 1000;
+        buffer = 4 * eta_alsa_fill_us(level);
         if (buffer < 4 * period) buffer = 4 * period;
     }
     snd_pcm_uframes_t boundary;
