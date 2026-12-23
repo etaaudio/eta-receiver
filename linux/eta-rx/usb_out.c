@@ -165,6 +165,7 @@ static const char *take(const eta_caps *alsa)
     static uint8_t b[16384];
     static char why[160];
     char path[64], dev[64];
+    if (!rx.busy) return "it needs busy mode: ALSA plays";   /* asleep it would wake for every transfer, and late */
     if (rx.ndev != 1) return "several DACs in use: they play through ALSA";
     snprintf(dev, sizeof dev, "%s", rx.dev[0]);
     bool usb = usb_path(dev, path, sizeof path);   /* names the DAC by its id, as refused does */

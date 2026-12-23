@@ -98,6 +98,7 @@ static void whole_dac(void)
     FILE *f = fopen("asound/card0/usbbus", "w"); assert(f && fputs("001/003\n", f) > 0 && !fclose(f));
     f = fopen("asound/card0/id", "w"); assert(f && fputs("E2\n", f) > 0 && !fclose(f));
     rx.ndev = 1;
+    rx.busy = true;
     snprintf(rx.alsa_config, sizeof rx.alsa_config, "hw:0");
     ranges[0] = 1; ranges[1] = 0; range(0, 44100, 768000, 0); answer = 14;
     heard = malloc(16u << 20);
@@ -106,6 +107,9 @@ static void whole_dac(void)
     /* packets for the rate and one frame more are enough, up to the top rate */
     PLUG(AS(1, 2, 16, 388), AS(2, 3, 24, 582), AS(3, 4, 32, 776));
     alsa_offers(7, 768000);
+    rx.busy = false;   /* only in busy mode */
+    assert(!taken() && !claimed);
+    rx.busy = true;
     assert(taken() && claimed == 2 && !strcmp(rx.dev[0], "hw:CARD=E2,DEV=0") && !strcmp(rx.alsa_config, rx.dev[0]));
     static const uint32_t rates[] = { 44100, 192000, 705600, 768000 }, buffers[] = { 10, 20, 50 };
     for (int i = 0; i < 4; i++) for (int k = 0; k < 3; k++) for (int b = 0; b < 3; b++) for (int ppm = -300; ppm <= 300; ppm += 300)
