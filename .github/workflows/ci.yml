@@ -1,0 +1,38 @@
+name: CI
+
+# Docs-only changes do not run it.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { submodules: recursive }
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev shellcheck
+      - run: make -C linux
+      - run: sh tests/run.sh
+      - run: shellcheck -s sh linux/eta-setup linux/eta-tune tests/tune_test.sh
+      - name: eta-setup and eta-tune (fake machines)
+        run: sh tests/setup_test.sh && sh tests/tune_test.sh
+      - name: eta-tui
+        run: cargo build --release --locked && cargo test --release --locked
+        working-directory: tools/eta-tui

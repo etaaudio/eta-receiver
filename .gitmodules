@@ -1,0 +1,3 @@
+[submodule "eta-protocol"]
+	path = eta-protocol
+	url = https://github.com/etaaudio/eta-protocol

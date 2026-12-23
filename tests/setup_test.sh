@@ -28,7 +28,7 @@ machine() {   # machine <name>: an empty one, with the config templates installe
     mkdir -p "$T/$1/root/usr/share/eta" "$T/$1/proc/asound" "$T/$1/sys/class/net/lo" "$T/$1/dt"
     : > "$T/$1/proc/asound/cards"
     cp linux/eta-rx/eta-rx.conf "$T/$1/root/usr/share/eta/"
-    cp linux/eta-send/eta-send.default "$T/$1/root/usr/share/eta/"
+    printf 'ETA_IFACE=eth0\nETA_ARGS=\n' > "$T/$1/root/usr/share/eta/eta-send.default"   # the sender package's
 }
 run() {   # run <machine> <args...>: output in $OUT
     m=$1
