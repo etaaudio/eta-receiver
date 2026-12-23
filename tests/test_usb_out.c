@@ -1,19 +1,17 @@
-/* usb_out.c without a DAC. What it reads from one, which may say anything: descriptors, the clock's rates,
- * feedback; whole, cut short and damaged. And against a pretend DAC: which ones are taken, that every sample
- * arrives, and that ALSA gets a DAC that fails. SPDX-License-Identifier: MIT */
-#include <assert.h>
-#include <stdarg.h>
-#include <sys/ioctl.h>
+/* usb_out.c against a pretend DAC (eta-usb/tests/pretend_dac.h): which ones are taken, that every sample arrives, and that
+ * ALSA gets a DAC that fails. What a DAC says, whole or damaged, is tested in eta-usb. SPDX-License-Identifier: MIT */
+#include "../eta-usb/tests/pretend_dac.h"
 #include <sys/stat.h>
-static int fake_ioctl(int fd, unsigned long req, ...);
 #define ioctl fake_ioctl
 #define ASOUND "asound"   /* in a new empty folder */
 #define USBDEV "usb"
+#define nanosleep fake_sleep
+#include "../eta-usb/usb_dac.c"
 #include "../linux/eta-rx/usb_out.c"
 #undef ioctl
+#undef nanosleep
 
 struct rx rx;
-static uint64_t now_ns = 1000000000;
 uint64_t rx_mono(void) { return now_ns; }
 int alsa_outputs(rx_output *o, int max) { (void)o; (void)max; return 0; }
 
@@ -23,125 +21,6 @@ static void a_caps(eta_caps *c) { *c = alsa_has; snprintf(rx.dac_name, sizeof rx
 static int a_open(int d, eta_format f, uint32_t rate) { (void)d; (void)f; (void)rate; alsa_opened++; return 0; }
 static void a_close(int d) { (void)d; }
 const sink_ops alsa_sink = { .name = "alsa", .caps = a_caps, .open = a_open, .close = a_close };
-
-/* ---- the pretend DAC ---- */
-static uint8_t ranges[2 + 12 * 40];   /* the clock's answer to "which rates?" */
-static int answer;                    /* how many bytes of it come back */
-static int pin = 1;                   /* the input its clock selector is on */
-static uint32_t clock_hz = 48000, asks;   /* its rate; the feedback it gives */
-static bool unplugged, no_transfers, stuck_clock;
-static int claimed, given_back;
-static struct { struct usbdevfs_urb *u; uint64_t end; } q[2][16];   /* [1]: feedback */
-static int qn[2];
-static uint64_t qend[2];
-static unsigned longest;
-static uint8_t *heard;
-static size_t nheard;
-
-static int control_(struct usbdevfs_ctrltransfer *c)
-{
-    if (c->bRequest == 2) {
-        int n = answer < c->wLength ? answer : c->wLength;
-        if (n > 0) memcpy(c->data, ranges, (size_t)n);
-        return n;
-    }
-    if (c->wLength == 1) { *(uint8_t *)c->data = (uint8_t)pin; return 1; }
-    if (c->bRequestType & 0x80) eta_put32(c->data, clock_hz);
-    else if (!stuck_clock) clock_hz = eta_get32(c->data);
-    return 4;
-}
-
-static int submit_(struct usbdevfs_urb *x)
-{
-    int k = x->endpoint >> 7;
-    unsigned all = 0;
-    if (no_transfers) { errno = ENOSPC; return -1; }
-    for (int i = 0; i < x->number_of_packets; i++) {
-        unsigned l = x->iso_frame_desc[i].length;
-        all += l;
-        if (!k && l > longest) longest = l;
-    }
-    assert(all == (unsigned)x->buffer_length && qn[k] < 16);
-    qend[k] = (qend[k] > now_ns ? qend[k] : now_ns) + (uint64_t)x->number_of_packets * 125000 * (k ? 8 : 1);
-    q[k][qn[k]].u = x;
-    q[k][qn[k]++].end = qend[k];
-    return 0;
-}
-
-static int reap_(struct usbdevfs_urb **out)
-{
-    for (int k = 0; k < 2; k++) {
-        if (!qn[k] || (q[k][0].end > now_ns && !unplugged)) continue;
-        struct usbdevfs_urb *x = q[k][0].u;
-        memmove(q[k], q[k] + 1, (size_t)--qn[k] * sizeof q[k][0]);
-        x->status = 0;
-        for (int i = 0; i < x->number_of_packets; i++) {
-            x->iso_frame_desc[i].status = 0;
-            if (k) { eta_put32((uint8_t *)x->buffer + 4 * i, asks); x->iso_frame_desc[i].actual_length = 4; }
-        }
-        if (!k && heard) { memcpy(heard + nheard, x->buffer, (size_t)x->buffer_length); nheard += (size_t)x->buffer_length; }
-        *out = x;
-        return 0;
-    }
-    errno = unplugged ? ENODEV : EAGAIN;
-    return -1;
-}
-
-static int fake_ioctl(int fd, unsigned long req, ...)
-{
-    (void)fd;
-    va_list ap;
-    va_start(ap, req);
-    void *a = va_arg(ap, void *);
-    va_end(ap);
-    if (req == USBDEVFS_REAPURBNDELAY) return reap_(a);
-    if (unplugged) { errno = ENODEV; return -1; }
-    if (req == USBDEVFS_CONTROL) return control_(a);
-    if (req == USBDEVFS_SUBMITURB) return submit_(a);
-    if (req == USBDEVFS_GET_SPEED) return HIGH_SPEED;
-    if (req == USBDEVFS_DISCONNECT_CLAIM) claimed++;
-    if (req == USBDEVFS_IOCTL) given_back++;
-    if (req == USBDEVFS_DISCARDURB)
-        for (int k = 0; k < 2; k++) { for (int i = 0; i < qn[k]; i++) q[k][i].end = 0; qend[k] = 0; }
-    return 0;
-}
-
-#define AS(alt, sub, bits, max) \
-    9, 4, 1, alt, 2, 1, 2, 0x20, 0,   16, 0x24, 1, 1, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,   6, 0x24, 2, 1, sub, bits, \
-    7, 5, 0x01, 5, (max) & 255, (max) >> 8, 1,   8, 0x25, 1, 0, 0, 0, 0, 0,   7, 5, 0x81, 0x11, 4, 0, 4
-#define HEAD \
-    18, 1, 0, 2, 0xef, 2, 1, 64, 1, 2, 3, 4, 0, 1, 1, 2, 3, 1,                           \
-    9, 2, 0, 0, 2, 1, 0, 0x80, 50,                                                       \
-    9, 4, 0, 0, 0, 1, 1, 0x20, 0,                                                  /* control interface */ \
-    9, 0x24, 1, 0, 2, 8, 0, 0, 0,                                                        \
-    8, 0x24, 0x0a, 41, 3, 7, 0, 0,                                                 /* clock source 41 */ \
-    8, 0x24, 0x0b, 40, 1, 41, 0, 0,                                                /* selector 40, its input 41 */ \
-    17, 0x24, 2, 1, 1, 1, 0, 40, 2, 3, 0, 0, 0, 0, 0, 0, 0,                        /* input terminal 1, clock 40 */ \
-    9, 4, 1, 0, 0, 1, 2, 0x20, 0                                                  /* streaming interface, off */
-static const uint8_t dac[] = { HEAD, AS(1, 2, 16, 392), AS(2, 3, 24, 588), AS(3, 4, 32, 784) };
-
-static void range(int i, uint32_t lo, uint32_t hi, uint32_t step)
-{
-    eta_put32(ranges + 2 + 12 * i, lo); eta_put32(ranges + 6 + 12 * i, hi); eta_put32(ranges + 10 + 12 * i, step);
-}
-
-static bool offers(eta_format f, uint32_t rate)
-{
-    return listed((eta_cap_entry){ (uint8_t)f, rate });
-}
-
-static bool parse(const uint8_t *b, size_t n)   /* from a block of exactly n bytes: AddressSanitizer sees a read past it */
-{
-    uint8_t *m = malloc(n ? n : 1);
-    memcpy(m, b, n);
-    bool ok = find_alts(m, n);
-    u.clock = ok ? find_clock(m, n, 1) : 0;
-    free(m);
-    for (int k = 0; k < 3; k++)   /* whatever it said: only what the rest of the file can play */
-        assert(!u.alt[k].alt || (u.alt[k].subslot == k + 2 && u.alt[k].ch == 2 && u.alt[k].ep_out && u.alt[k].ep_fb && u.alt[k].out_max &&
-                                 u.alt[k].out_max <= 1024 && u.alt[k].out_shift <= 3 && u.alt[k].fb_shift <= 5 && u.alt[k].fb_max >= 3));
-    return ok;
-}
 
 /* ---- a whole DAC: as eta-rx meets it ---- */
 static const uint8_t *desc;
@@ -188,7 +67,7 @@ static void play(eta_format f, uint32_t rate, uint32_t buffer_ms, int ppm)
     atomic_store(&rx.buffer_us, buffer_ms * 1000);
     assert(!(usb_sink.open)(0, f, rate));
     ring_reset(r, f, rate);
-    asks = (uint32_t)(nominal_fb(rate) * (1 + ppm * 1e-6));
+    asks = (uint32_t)((uint32_t)(((uint64_t)rate << 16) / 8000) * (1 + ppm * 1e-6));
     nheard = 0; longest = 0;
     uint64_t pos = 0, t0 = now_ns;
     uint32_t level = (uint32_t)((uint64_t)rate * usb_sink.fill_ms(buffer_ms) / 1000), seed = 1;
@@ -205,7 +84,7 @@ static void play(eta_format f, uint32_t rate, uint32_t buffer_ms, int ppm)
         seed = seed * 1103515245 + 12345;
         now_ns += 400000 + seed % 200000 + (c % 500 == 499 ? 2000000 : 0);   /* a look every 0.5 ms, sometimes 2 ms late */
     }
-    assert(nheard / r->bpf > (now_ns - t0) / 1000 * rate / 1000000 - rate / 50 && !r->gaps && longest <= u.alt[u.cur].out_max && !usb_lost());
+    assert(nheard / r->bpf > (now_ns - t0) / 1000 * rate / 1000000 - rate / 50 && !r->gaps && longest <= u.d.a->out_max && !usb_lost());
     for (size_t i = 0; i < nheard; i++) assert(heard[i] == sample(i));
     usb_sink.stop(0);
     assert(!qn[0] && !qn[1]);
@@ -243,7 +122,7 @@ static void whole_dac(void)
     play(ETA_FMT_S32_LE, 192000, 20, 300);
     PLUG(AS(1, 4, 24, 200), AS(2, 4, 32, 200));
     alsa_offers(4, 192000);
-    assert(taken() && u.alt[2].alt == 2);
+    assert(taken() && u.d.set[2].alt == 2);
 
     /* left to ALSA and never touched: formats only it offers, packets too small, a MIDI interface */
     PLUG(AS(1, 4, 32, 776));
@@ -312,74 +191,7 @@ static void whole_dac(void)
 
 int main(void)
 {
-    assert(parse(dac, sizeof dac));
-    assert(u.ac_if == 0 && u.as_if == 1 && u.clock == 41);
-    assert(u.alt[0].alt == 1 && u.alt[1].alt == 2 && u.alt[2].alt == 3);
-    assert(u.alt[2].ep_out == 1 && u.alt[2].ep_fb == 0x81 && u.alt[2].out_max == 784 && u.alt[2].out_shift == 0 && u.alt[2].fb_max == 4 && u.alt[2].fb_shift == 3);
-
-    static const uint8_t two[] = { 8, 0x24, 0x0a, 41, 3, 7, 0, 0,   8, 0x24, 0x0a, 42, 3, 7, 0, 0,   9, 0x24, 0x0b, 40, 2, 41, 42, 0, 0,
-                                   17, 0x24, 2, 1, 1, 1, 0, 40, 2, 3, 0, 0, 0, 0, 0, 0, 0 };
-    assert(find_clock(two, sizeof two, 1) == 41);   /* two clocks: the one its selector is on */
-    pin = 2;
-    assert(find_clock(two, sizeof two, 1) == 42);
-    pin = 3;
-    assert(!find_clock(two, sizeof two, 1));
-    pin = 1;
-
-    /* rates: two single ones and a range; what a packet can't hold is left out */
-    ranges[0] = 3; range(0, 44100, 44100, 0); range(1, 48000, 48000, 0); range(2, 96000, 768000, 96000);
-    answer = 2 + 12 * 3;
-    read_caps();
-    assert(offers(ETA_FMT_S16_LE, 44100) && offers(ETA_FMT_S32_LE, 48000) && offers(ETA_FMT_S24_3LE, 192000));
-    assert(!offers(ETA_FMT_S16_LE, 88200) && offers(ETA_FMT_S32_LE, 384000) && offers(ETA_FMT_S32_LE, 768000) && !offers(ETA_FMT_S32_LE, 705600));
-    ranges[0] = ranges[1] = 255;   /* "65535 of them", but three came */
-    read_caps();
-    assert(offers(ETA_FMT_S16_LE, 48000));
-    for (answer = -1; answer < 14; answer++) { read_caps(); assert(!u.caps.n); }
-    answer = sizeof ranges;        /* more than fits */
-    read_caps();
-
-    /* feedback: near the rate counts, anything else is left out */
-    uint8_t buf[16] = { 0 };
-    struct usbdevfs_urb *b = calloc(1, sizeof *b + 4 * sizeof(struct usbdevfs_iso_packet_desc));
-    xfer x = { .u = b, .buf = buf };
-    b->number_of_packets = 4;
-    for (int i = 0; i < 4; i++) b->iso_frame_desc[i] = (struct usbdevfs_iso_packet_desc){ .length = 4, .actual_length = 4 };
-    u.nominal = u.fb = nominal_fb(48000);
-    u.cur = 0;
-    take_fb(&x);                              /* zeros */
-    assert(u.fb == u.nominal && !u.odd_fb);
-    eta_put32(buf, 0xffffffff); eta_put32(buf + 4, u.nominal + 10); eta_put32(buf + 8, u.nominal + 20); eta_put32(buf + 12, u.nominal + 5000);
-    b->iso_frame_desc[3].status = 1;          /* failed: not counted */
-    take_fb(&x);
-    assert(u.fb == u.nominal + 15);
-    for (int i = 0; i < 4; i++) { eta_put32(buf + 4 * i, 2 * u.nominal); b->iso_frame_desc[i].status = 0; }
-    take_fb(&x);                              /* only odd ones: as before, and said once */
-    assert(u.fb == u.nominal + 15 && u.odd_fb && !usb_lost() && !u.odd_fb);
-    u.alt[0].out_max = 6 * 4;                 /* never more than a packet holds */
-    eta_put32(buf, u.nominal + 100);
-    take_fb(&x);
-    assert(u.fb == u.nominal);
-    free(b);
-
-    /* cut short anywhere, then damaged at random (the same way every time) */
-    for (size_t n = 0; n < sizeof dac; n++) parse(dac, n);
-    uint32_t r = 1;
-    int still = 0;
-    for (int i = 0; i < 300000; i++) {
-        uint8_t m[sizeof dac];
-        memcpy(m, dac, sizeof m);
-        for (int k = 0; k <= i % 4; k++) {
-            r = r * 1664525u + 1013904223u;
-            m[(r >> 8) % sizeof m] = (uint8_t)(r >> 24);
-        }
-        pin = (int)(r >> 16 & 7);
-        still += parse(m, sizeof m);
-    }
-    assert(still > 0 && still < 300000);
-    pin = 1;
-    u.cur = -1;
     whole_dac();
-    printf("usb_out: ok (%d of 300000 damaged ones still usable)\n", still);
+    printf("usb_out: ok\n");
     return 0;
 }
