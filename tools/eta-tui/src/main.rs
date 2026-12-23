@@ -153,19 +153,62 @@ fn fit_warning(us: u32, cycle_us: u32, min_us: u32) -> Option<(String, bool)> {
     Some((format!("Uneven: {:.1} sends, so the last one is cut. It still plays; {near} evenly.", f64::from(us) / f64::from(cycle_us)), false))
 }
 
-/// The buffer as a row of sends, with its samples below: green when they fit evenly, the cut one in yellow.
-fn buffer_view(us: u32, cycle_us: u32, min_us: u32) -> Vec<Line<'static>> {
+/// How a buffer and a send cycle play: 0 clear, 1 rare gaps, 2 gaps, 3 broken (the same in ETA Player: EtaPanel.swift and
+/// windows/buffer_fit.h). Before there is anything to count it is a forecast: gaps plus times run dry in 20 s, measured on one
+/// Raspberry Pi 4 in fast mode with one USB DAC over a cable, the worst run. After 20 s of music the receiver's own count decides.
+const MEASURED: [(u32, [u8; 6]); 9] = [
+    (500, [3, 3, 3, 3, 3, 3]),
+    (1_000, [2, 2, 2, 3, 3, 3]),
+    (2_000, [1, 2, 3, 3, 3, 3]),
+    (3_000, [1, 1, 0, 1, 3, 3]),
+    (5_000, [2, 0, 0, 1, 3, 3]),
+    (10_000, [1, 0, 0, 1, 1, 0]),
+    (14_000, [0, 0, 1, 1, 1, 0]),
+    (20_000, [0, 0, 0, 1, 1, 0]),
+    (50_000, [0, 0, 0, 0, 0, 0]),
+];
+fn play_forecast(us: u32, cycle_us: u32) -> u8 {   // sizes between two measured ones play like the smaller
+    let row = MEASURED.iter().rev().find(|r| r.0 <= us);
+    let col = [125, 250, 500, 1000, 2000, 4000].iter().rposition(|c| *c <= cycle_us);
+    match (row, col) { (Some(r), Some(c)) if us >= 2 * cycle_us => r.1[c], _ => 3 }
+}
+
+#[derive(Default)]
+struct PlayTrack { key: (u32, u32), since: f64, base: Option<f64>, last: Option<u8>, cur: u8 }
+
+impl PlayTrack {
+    /// Every status: `count` is the stream's gaps and dry moments so far, `now` in s. The first 3 s, the start, don't count.
+    fn update(&mut self, key: (u32, u32), playing: bool, count: f64, now: f64) {
+        if key != self.key { *self = PlayTrack { key, since: now, ..Default::default() }; }
+        if !playing || self.base.is_some_and(|b| count < b) {
+            (self.base, self.cur, self.since) = (None, 0, now);
+            return;
+        }
+        let Some(b) = self.base else {
+            if now - self.since >= 3.0 { (self.base, self.since) = (Some(count), now); }
+            return;
+        };
+        self.cur = match count - b { n if n < 1.0 => 0, n if n < 10.0 => 1, n if n < 100.0 => 2, _ => 3 };
+        if now - self.since >= 20.0 { *self = PlayTrack { key, since: now, base: Some(count), last: Some(self.cur), cur: 0 }; }
+    }
+    /// What was counted holds only for the pair in use; another one gets its forecast.
+    fn level(&self, us: u32, cycle_us: u32) -> u8 {
+        if us < 2 * cycle_us { return 3; }
+        if (us, cycle_us) == self.key { self.last.unwrap_or(play_forecast(us, cycle_us)).max(self.cur) } else { play_forecast(us, cycle_us) }
+    }
+}
+
+/// The buffer as a row of sends, with its samples below, in the colour of how it plays.
+fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'static>> {
     const W: u32 = 64;   // with its label, inside an 80-column terminal
     let (cycle, grey) = (cycle_us.max(1), Style::default().fg(Color::DarkGray));
     let block = cycle * block_sends(us, cycle);
     let warn = fit_warning(us, cycle, min_us);
-    let bad = matches!(warn, Some((_, true)));
+    let color = if matches!(warn, Some((_, true))) { Color::Red } else { [Color::Green, Color::Yellow, Color::Indexed(208), Color::Red][usize::from(level.min(3))] };
     let at = |c: u32| ((u64::from(c) * 2 + 1) * u64::from(us) / (2 * u64::from(W)) / u64::from(block)) as u32;
-    let whole = us / block;
     let mut bar = vec![Span::raw("       ")];
     for c in 0..W {
         let gap = c + 1 < W && at(c) != at(c + 1);
-        let color = if bad { Color::Red } else if at(c) < whole { Color::Green } else { Color::Yellow };
         bar.push(Span::styled(if gap { " " } else { "█" }, Style::default().fg(color)));
     }
     let scale = |name: &str, rate: u64| {
@@ -225,6 +268,8 @@ const PAIR_NOTE: &str = "ids are device IDs (an address for older devices); with
 struct App {
     socket: String,
     status: Result<Value, String>,
+    track: PlayTrack,
+    started: Instant,
     level: VecDeque<u64>, // buffered / level ms x 10
     picker: Option<Picker>,
     outputs: Option<Outputs>,
@@ -268,6 +313,12 @@ impl App {
 
     fn poll(&mut self) {
         self.status = command(&self.socket, "status");
+        if let Ok(v) = &self.status {
+            let (c, key) = (if self.sender() { "rx" } else { "counters" }, (self.buffer_us().0, self.cycle_us()));
+            let playing = txt(v, &["state"]) == "STREAMING" && (!self.sender() || v.pointer("/rx/output_running").and_then(Value::as_bool) == Some(true));
+            let count = ["gaps", "underruns"].iter().filter_map(|k| num(v, &[c, k])).sum();
+            self.track.update(key, playing, count, self.started.elapsed().as_secs_f64());
+        }
         let l = match &self.status {
             Ok(v) if self.sender() => num(v, &["level_ms"]).unwrap_or(0.0),
             Ok(v) => num(v, &["stream", "buffered_ms"]).unwrap_or(0.0),
@@ -1094,7 +1145,7 @@ fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
     }
     lines.push(Line::from(""));
     let (buf, min) = app.buffer_us();
-    lines.extend(buffer_view(buf, CYCLES[sel].0, min));
+    lines.extend(buffer_view(buf, CYCLES[sel].0, min, app.track.level(buf, CYCLES[sel].0)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         match ppc { Some(p) => format!("Now: {p:.0} packet(s) per cycle. Older receivers take only 500 us; ETA falls back."), None => "Older receivers take only 500 us; ETA falls back to it.".into() },
@@ -1125,7 +1176,7 @@ fn draw_buffer_pick(f: &mut Frame, app: &App, sel: u32) {
         ]));
     }
     lines.push(Line::from(""));
-    lines.extend(buffer_view(sel, cycle, min));
+    lines.extend(buffer_view(sel, cycle, min, app.track.level(sel, cycle)));
     let grey = |t: String| Line::from(Span::styled(t, Style::default().fg(Color::DarkGray)));
     lines.push(Line::from(""));
     lines.push(grey(format!("Bigger rides out stalls; smaller is quicker. Down to {} ms here{}", ms(min), if min < 10_000 { "; under 10, use a cable." } else { "." })));
@@ -1362,6 +1413,8 @@ fn main() -> std::io::Result<()> {
     let mut app = App {
         socket,
         status: Err("not polled yet".into()),
+        track: PlayTrack::default(),
+        started: Instant::now(),
         level: VecDeque::new(),
         picker: None,
         outputs: None,
@@ -1470,9 +1523,10 @@ mod tests {
         assert!(fit_warning(350, 250, 350).unwrap().1 && !fit_warning(350, 125, 350).unwrap().1 && fit_warning(375, 125, 350).is_none());
         for us in [500, 1500, 20_000, 96_000, 500_000] {
             for (c, _) in CYCLES {
-                let v = buffer_view(us, c, 500);
+                let v = buffer_view(us, c, 500, 1);
                 assert!(v.iter().all(|l| l.width() <= 94), "{us} at {c}");
-                assert_eq!(v[1].spans.iter().any(|s| s.style.fg == Some(Color::Yellow)), us >= 2 * c && !fits(us, c), "{us} at {c}");
+                let want = if us >= 2 * c { Color::Yellow } else { Color::Red };
+                assert!(v[1].spans.iter().skip(1).all(|s| s.style.fg == Some(want)), "one colour for every block: {us} at {c}");
             }
         }
         assert_eq!((ms(1500), ms(20_000)), ("1.5".into(), "20".into()));
@@ -1483,7 +1537,7 @@ mod tests {
     #[test]
     fn pickers_fit_80_columns() {
         let mut app = App {
-            socket: String::new(), status: Err(String::new()), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
+            socket: String::new(), status: Err(String::new()), track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
             cycle_pick: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
         };
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -1498,5 +1552,23 @@ mod tests {
             check(&app, None);
             for (us, _) in BUFFERS { check(&app, Some(us)); }
         }
+    }
+
+    #[test]
+    fn playback_colours() {
+        assert_eq!([(20_000, 500), (2_000, 500), (2_000, 250), (500_000, 4000), (350, 125), (1_000, 1000), (12_000, 3000)].map(|(b, c)| play_forecast(b, c)), [0, 3, 2, 0, 3, 3, 1]);
+        let (mut t, k) = (PlayTrack::default(), (2_000, 250));
+        for s in 0..=10 { t.update(k, true, 7.0, f64::from(s)); }
+        assert_eq!(t.level(2_000, 250), 2);   // the start isn't counted; not 20 s yet: the forecast
+        for s in 11..=23 { t.update(k, true, 7.0, f64::from(s)); }
+        assert_eq!((t.level(2_000, 250), t.level(2_000, 500)), (0, 3));   // 20 s clean: the receiver knows better, for this pair
+        t.update(k, true, 8.0, 24.0);
+        assert_eq!(t.level(2_000, 250), 1);   // a gap shows at once
+        t.update(k, true, 300.0, 25.0);
+        assert_eq!(t.level(2_000, 250), 3);
+        t.update(k, false, 0.0, 26.0);
+        assert_eq!(t.level(2_000, 250), 0);
+        t.update((5_000, 125), true, 0.0, 27.0);
+        assert_eq!((t.level(5_000, 125), t.level(1_000, 1000)), (2, 3));
     }
 }
