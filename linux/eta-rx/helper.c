@@ -34,6 +34,7 @@ static struct {
     uint8_t devid[ETA_DEVID_LEN];   /* ours (SPEC 11.1) */
     char peer_path[512];
     char output_path[512];               /* the chosen DACs, saved across restarts (overrides alsa_device) */
+    char conf_dev[64];                  /* alsa_device as the config has it */
     char latency_path[512];              /* revision 1.10: `latency <id> <us>` choices, one "id us" line each */
     struct { char id[64]; int32_t us; } lat[16];
     int nlat;
@@ -197,8 +198,13 @@ static void apply_latencies(void)
 {
     for (int d = 0; d < RX_MAX_DACS; d++) {
         int32_t ns = rx.dac_latency_ns;
-        for (int i = 0; d < rx.ndev && i < h.nlat; i++)
-            if (!strcmp(h.lat[i].id, rx.dev[d])) ns = h.lat[i].us * 1000;
+        bool own = false;
+        /* direct USB output renames the config's "hw:0" by the DAC's id: one saved as "hw:0" counts too, after the DAC's own */
+        bool conf = d == 0 && !strcmp(rx.dev[0], rx.alsa_config);
+        for (int i = 0; d < rx.ndev && i < h.nlat; i++) {
+            if (!strcmp(h.lat[i].id, rx.dev[d])) { ns = h.lat[i].us * 1000; own = true; }
+            else if (conf && !own && !strcmp(h.lat[i].id, h.conf_dev)) ns = h.lat[i].us * 1000;
+        }
         atomic_store(&rx.lat_ns[d], ns);
     }
 }
@@ -1106,6 +1112,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             rx.ndev = n;
         }
     }
+    snprintf(h.conf_dev, sizeof h.conf_dev, "%s", rx.alsa_config);
     load_latencies();
     apply_latencies();
     char idpath[512], hex[2 * ETA_DEVID_LEN + 1];
@@ -1176,6 +1183,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             h.next_dac_try = now + 1000 * MS;
             rx.sink->caps(&h.caps);
             if (h.caps.n) {
+                apply_latencies();   /* its name may have changed, as at the start */
                 fprintf(stderr, "eta-rx: DAC found: %s, %u formats\n", rx.dac_name, h.caps.n);
                 if (h.st == NO_DAC) {
                     go(IDLE);
