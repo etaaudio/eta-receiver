@@ -198,9 +198,15 @@ static bool rate_fits(const usb_alt *a, uint32_t rate)
     return ((((uint64_t)nominal_fb(rate) << a->out_shift) + 0xffff) >> 16) + 1 <= pack_frames(a);
 }
 
+static bool fits(eta_cap_entry e)   /* one of its settings takes this, if its clock does (the clock answers only once the DAC is ours) */
+{
+    for (int k = 0; k < 3; k++) if (fmts[k] == e.format && u.alt[k].alt && rate_fits(&u.alt[k], e.rate)) return true;
+    return false;
+}
+
 static void read_caps(void)   /* the clock's rates x the formats */
 {
-    static const uint32_t rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000 };
+    static const uint32_t rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000, 1411200 };
     static uint8_t r[2 + 12 * 32];
     int n = control(0xa1, 2, 0x0100, (uint16_t)(u.clock << 8 | u.ac_if), r, sizeof r);
     unsigned k = n >= 14 ? r[0] | r[1] << 8 : 0;
@@ -216,9 +222,21 @@ static void read_caps(void)   /* the clock's rates x the formats */
             }
 }
 
-static bool has(const eta_caps *c, eta_cap_entry e)
+/* Why ALSA plays: it offers something this file can't send. NULL: nothing. */
+static const char *lacks(const eta_caps *alsa, bool (*can)(eta_cap_entry))
 {
-    for (uint32_t i = 0; i < c->n; i++) if (c->e[i].format == e.format && c->e[i].rate == e.rate) return true;
+    static char why[96];
+    for (uint32_t i = 0; i < alsa->n; i++)
+        if (!can(alsa->e[i])) {
+            snprintf(why, sizeof why, "it can't play all this DAC takes (format 0x%02x at %u Hz): ALSA plays", alsa->e[i].format, alsa->e[i].rate);
+            return why;
+        }
+    return NULL;
+}
+
+static bool listed(eta_cap_entry e)
+{
+    for (uint32_t i = 0; i < u.caps.n; i++) if (u.caps.e[i].format == e.format && u.caps.e[i].rate == e.rate) return true;
     return false;
 }
 
@@ -287,9 +305,10 @@ static const char *take(const eta_caps *alsa)
     char path[64], dev[64];
     if (rx.ndev != 1) return "several DACs in use: they play through ALSA";
     snprintf(dev, sizeof dev, "%s", rx.dev[0]);
+    bool usb = usb_path(dev, path, sizeof path);   /* names the DAC by its id, as refused does */
     if (!strcmp(dev, u.refused)) return "this DAC couldn't be driven before: ALSA plays";
     u.refused[0] = 0;
-    if (!usb_path(dev, path, sizeof path)) return "not a USB DAC: it plays through ALSA";
+    if (!usb) return "not a USB DAC: it plays through ALSA";
     if ((u.fd = open(path, O_RDWR | O_CLOEXEC)) < 0) {
         snprintf(why, sizeof why, "can't open %s (%s): ALSA plays", path, strerror(errno));
         return why;
@@ -297,6 +316,7 @@ static const char *take(const eta_caps *alsa)
     ssize_t n = read(u.fd, b, sizeof b);
     const char *r = NULL;
     if (n <= 0 || ioctl(u.fd, USBDEVFS_GET_SPEED) != HIGH_SPEED || !find_alts(b, (size_t)n)) r = "this DAC isn't a high speed USB Audio 2 device with feedback and nothing but one output: ALSA plays";
+    else if ((r = lacks(alsa, fits))) ;   /* before the DAC is touched: giving it back takes a moment, and a sender may be opening it */
     else if ((u.mem = mmap(NULL, MEM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, u.fd, 0)) == MAP_FAILED) { u.mem = NULL; r = "no USB memory: ALSA plays"; }
     if (r) {
         close(u.fd);
@@ -323,14 +343,14 @@ static const char *take(const eta_caps *alsa)
         u.caps.n = 0;
         if (u.clock) read_caps();
         else r = "this DAC's clock can't be found: ALSA plays";
-        for (uint32_t i = 0; i < alsa->n && !r; i++)
-            if (!has(&u.caps, alsa->e[i])) {
-                snprintf(why, sizeof why, "it can't play all this DAC takes (format 0x%02x at %u Hz): ALSA plays", alsa->e[i].format, alsa->e[i].rate);
-                r = why;
-            }
+        if (!r) r = lacks(alsa, listed);
         u.caps = *alsa;   /* no more than ALSA either: it knows some DACs' faults */
     }
-    if (r) { give_back(); return r; }
+    if (r) {   /* not again: it would be away from ALSA for a moment every time */
+        snprintf(u.refused, sizeof u.refused, "%s", dev);
+        give_back();
+        return r;
+    }
     if (!strcmp(rx.alsa_config, rx.dev[0])) snprintf(rx.alsa_config, sizeof rx.alsa_config, "%s", dev);   /* dac_label goes by it */
     snprintf(rx.dev[0], sizeof rx.dev[0], "%s", dev);
     snprintf(u.dev, sizeof u.dev, "%s", dev);

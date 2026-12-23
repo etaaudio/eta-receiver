@@ -82,6 +82,7 @@ usb() {   # usb <config lines>
 }
 usb 'usb_direct = off\n'
 is "setting off: DAC without a driver given back" "$T/probed" "$(printf '1-1.2:1.0\n1-1.2:1.1')"
+if grep -q "back to its driver" "$T/out"; then echo "FAILED: says a driver came back when none did"; fail=1; else echo "ok: no driver came: doesn't say so"; fi
 is "setting off: no device handed out" "$T/chown" ""
 usb 'usb_direct = on\nhog = on\nalsa_device = hw:CARD=E2,DEV=0\n'
 is "only the DAC in use for user eta" "$T/chown" "eta $S/dev/bus/usb/001/003"

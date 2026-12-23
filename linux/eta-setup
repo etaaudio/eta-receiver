@@ -227,6 +227,7 @@ hat_check() {
 }
 
 usb_held() {   # eta-rx drives a USB DAC itself (usb_direct): the DAC has no sound card meanwhile
+    [ "$(conf_get "$CONF" usb_direct)" = on ] && [ "$(conf_get "$CONF" hog)" = on ] || return 1   # another program's DAC
     for i in "$SYS"/bus/usb/devices/*:*; do
         [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] || continue
         case $(readlink "$i/driver" 2>/dev/null) in */usbfs) return 0 ;; esac
@@ -237,10 +238,11 @@ usb_held() {   # eta-rx drives a USB DAC itself (usb_direct): the DAC has no sou
 choose_dac() {
     echo
     echo "DAC (sound output):"
-    if usb_held; then
-        st=$(conf_get "$CONF" state_dir)
-        DAC=$(cat "$ROOT${st:-/var/lib/eta-rx}/output" 2>/dev/null)
-        DAC=${DAC:-$(conf_get "$CONF" alsa_device)} DAC_CLASS=usb DAC_NAME="" LABEL=""
+    st=$(conf_get "$CONF" state_dir)
+    DAC=$(cat "$ROOT${st:-/var/lib/eta-rx}/output" 2>/dev/null)
+    DAC=${DAC:-$(conf_get "$CONF" alsa_device)}
+    if [ -n "$DAC" ] && usb_held; then
+        DAC_CLASS=usb DAC_NAME="" LABEL=""
         ok "DAC $DAC, which eta-rx is driving directly over USB now"
         note "to choose another one, stop eta-rx first (then the DAC shows in the list), or use eta-tui"
         return

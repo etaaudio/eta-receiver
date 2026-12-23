@@ -74,7 +74,8 @@ fi
 for i in "$S"/sys/bus/usb/devices/*:*; do
     [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] || continue
     [ ! -e "$i/driver" ] || continue
-    echo "${i##*/}" > "$S/sys/bus/usb/drivers_probe" 2>/dev/null && log "ok: ${i##*/} back to its driver"
+    echo "${i##*/}" > "$S/sys/bus/usb/drivers_probe" 2>/dev/null
+    [ -e "$i/driver" ] && log "ok: ${i##*/} back to its driver"
 done
 if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
     dac=$(cat "$S$(conf state_dir /var/lib/eta-rx)/output" 2>/dev/null)   # chosen in eta-tui or a sender: wins

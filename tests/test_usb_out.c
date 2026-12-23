@@ -127,7 +127,7 @@ static void range(int i, uint32_t lo, uint32_t hi, uint32_t step)
 
 static bool offers(eta_format f, uint32_t rate)
 {
-    return has(&u.caps, (eta_cap_entry){ (uint8_t)f, rate });
+    return listed((eta_cap_entry){ (uint8_t)f, rate });
 }
 
 static bool parse(const uint8_t *b, size_t n)   /* from a block of exactly n bytes: AddressSanitizer sees a read past it */
@@ -245,20 +245,27 @@ static void whole_dac(void)
     alsa_offers(4, 192000);
     assert(taken() && u.alt[2].alt == 2);
 
-    /* left to ALSA: formats only it offers, packets too small, a MIDI interface, a selector on no input */
+    /* left to ALSA and never touched: formats only it offers, packets too small, a MIDI interface */
     PLUG(AS(1, 4, 32, 776));
     alsa_offers(4 | 8, 768000);
-    assert(!taken() && given_back == 2);
+    assert(!taken() && !claimed);
     PLUG(AS(1, 4, 32, 768));
     alsa_offers(4, 768000);
-    assert(!taken());
+    assert(!taken() && !claimed);
     PLUG(AS(1, 4, 32, 200), 9, 4, 2, 0, 0, 1, 3, 0x20, 0);
     alsa_offers(4, 192000);
     assert(!taken() && !claimed);
+    /* what only its clock tells, once it is taken: refused for good, not taken again every second */
     PLUG(AS(1, 4, 32, 200));
     pin = 2;
-    assert(!taken());
+    assert(!taken() && given_back == 2 && claimed == 2);
     pin = 1;
+    assert(!taken() && claimed == 2);
+    PLUG(AS(1, 4, 32, 200));
+    answer = 0;
+    assert(!taken() && !taken() && claimed == 2);
+    answer = 14;
+    PLUG(AS(1, 4, 32, 200));
     assert(taken());
 
     /* taken, but it takes no transfers: ALSA has it from then on, until another output is chosen */

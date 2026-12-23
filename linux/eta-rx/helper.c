@@ -1116,6 +1116,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
     load_peers();
     if (h.paired) set_cfg(false, false, 0, 0, 0);
     rx.sink->caps(&h.caps);
+    apply_latencies();   /* again: direct USB output names "hw:0" by its id */
     h.st = !h.paired ? UNPAIRED : h.caps.n ? IDLE : NO_DAC;
     fprintf(stderr, "eta-rx: %s on %s, mtu %u, output %s%s%s, %u formats; %s\n", name, rx.ifname, rx.net.mtu, rx.sink->name,
             rx.dac_name[0] ? " " : "", rx.dac_name, h.caps.n, stname[h.st]);
@@ -1168,7 +1169,8 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
         }
         if (h.caps.n && usb_lost()) {
             fprintf(stderr, "eta-rx: the DAC stopped\n");
-            dac_lost();
+            if (h.paired) dac_lost();
+            else h.caps.n = 0;
         }
         if (!h.caps.n && now >= h.next_dac_try) {   /* no DAC (absent or busy): retry every second (SPEC 12.3) */
             h.next_dac_try = now + 1000 * MS;
