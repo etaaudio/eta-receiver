@@ -3,7 +3,7 @@ name: Update parts
 # Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
 # The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS), so one
 # change travels up by itself. It needs from the project: ci.yml with `workflow_call` and its `ref` input. If there is a
-# beta.yml, it is started after an update (the OS projects build an image with it).
+# beta.yml, it is started after an update with `run`, this run's number: the image the tests built is in its artifacts.
 # ponytail: looks once an hour, because a repository can't start another one's workflows without a secret key.
 # ponytail: trusts that a part's main is tested: changes get there by pull request, or by this.
 on:
@@ -77,7 +77,7 @@ jobs:
         run: |
           git push origin "$SHA:refs/heads/main"   # refused if main moved meanwhile: the next hour tries again
           git push -q origin :refs/heads/update-parts
-          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref main
+          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref main -f run="$GITHUB_RUN_ID"
       - if: needs.test.result != 'success'
         run: |
           # No free runner is not a failed test: forget the attempt, so the next hour tries again.
