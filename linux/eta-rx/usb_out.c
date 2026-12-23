@@ -49,7 +49,8 @@ static struct {
     char dev[64], name[64];      /* rx.dev[0] and its name when it was taken */
     char refused[64];            /* it was taken and couldn't be driven: left to ALSA */
     int card;
-    usb_alt alt[3];              /* S16_LE, S24_3LE, S32_LE; alt 0: not offered */
+    usb_alt alt[4];              /* S16_LE, S24_3LE, S32_LE, native DSD; alt 0: not offered */
+    eta_format dsd;              /* the last one's: DSD_U32_BE or _LE */
     eta_caps caps;
     uint32_t rate;
     int cur;                     /* the alt set, or -1 */
@@ -73,7 +74,7 @@ static struct {
     bool running;
 } u = { .fd = -1, .cur = -1 };
 
-static const eta_format fmts[3] = { ETA_FMT_S16_LE, ETA_FMT_S24_3LE, ETA_FMT_S32_LE };
+static eta_format fmt(int k) { return k == 0 ? ETA_FMT_S16_LE : k == 1 ? ETA_FMT_S24_3LE : k == 2 ? ETA_FMT_S32_LE : u.dsd; }
 
 static void say(const char *why)   /* once per reason: caps() runs every second while there is no DAC */
 {
@@ -122,15 +123,16 @@ static bool find_alts(const uint8_t *b, size_t n)
 {
     usb_alt c = { 0 };
     int ac = -1, as_if = -1;
-    bool as = false, pcm = false;
+    bool as = false, pcm = false, raw = false;
     memset(u.alt, 0, sizeof u.alt);
     u.ac_if = u.as_if = -1;
     for (size_t i = 0;;) {
         bool end = i + 2 > n || b[i] < 2 || i + b[i] > n;
         const uint8_t *d = b + i;
         if (end || d[1] == 4) {   /* a new interface setting: is the one before it usable? */
-            int k = c.subslot - 2;
-            if (as && pcm && c.ch == 2 && c.ep_out && c.ep_fb && k >= 0 && k <= 2 && c.bits <= c.subslot * 8 && c.bits >= (k ? 24 : 16) && c.out_max && c.out_max <= 1024 &&
+            int k = c.subslot > 4 ? -1 : c.subslot - 2;
+            if (raw) { k = c.subslot == 4 ? 3 : -1; c.bits = 32; }   /* 32 DSD bits, whatever it calls them */
+            if (as && (pcm || raw) && c.ch == 2 && c.ep_out && c.ep_fb && k >= 0 && k <= 3 && c.bits <= c.subslot * 8 && c.bits >= (k ? 24 : 16) && c.out_max && c.out_max <= 1024 &&
                 c.out_shift <= 3 && c.fb_shift <= 5 && c.fb_max >= 3 && c.bits > u.alt[k].bits && (u.as_if < 0 || u.as_if == as_if)) {
                 u.alt[k] = c;
                 u.as_if = as_if;
@@ -143,10 +145,11 @@ static bool find_alts(const uint8_t *b, size_t n)
                 c = (usb_alt){ .alt = d[3] };
                 as_if = d[2];
                 as = true;
-                pcm = false;
+                pcm = raw = false;
             }
         } else if (as && d[1] == 0x24 && d[0] >= 16 && d[2] == 1) {
             c.term = d[3]; pcm = d[5] == 1 && (d[6] & 1); c.ch = d[10];
+            raw = d[5] == 1 && !(d[6] | d[7] | d[8]) && d[9] == 0x80;   /* "raw data" and nothing else */
         } else if (as && d[1] == 0x24 && d[0] >= 6 && d[2] == 2) {
             c.subslot = d[4]; c.bits = d[5];
         } else if (as && d[1] == 5 && d[0] >= 7 && (d[3] & 3) == 1) {
@@ -206,12 +209,12 @@ static void read_caps(void)   /* the clock's rates x the formats */
     unsigned k = n >= 14 ? r[0] | r[1] << 8 : 0;
     if (n >= 14 && k > (unsigned)(n - 2) / 12) k = (unsigned)(n - 2) / 12;
     u.caps.n = 0;
-    for (size_t f = 0; f < 3; f++)
+    for (int f = 0; f < 4; f++)
         for (size_t i = 0; u.alt[f].alt && i < sizeof rates / sizeof rates[0]; i++)
             for (unsigned j = 0; j < k; j++) {
                 uint32_t lo = eta_get32(r + 2 + 12 * j), hi = eta_get32(r + 6 + 12 * j), step = eta_get32(r + 10 + 12 * j);
                 if (rates[i] < lo || rates[i] > hi || (step && (rates[i] - lo) % step) || !rate_fits(&u.alt[f], rates[i])) continue;
-                if (u.caps.n < ETA_CAPS_MAX) u.caps.e[u.caps.n++] = (eta_cap_entry){ (uint8_t)fmts[f], rates[i] };
+                if (u.caps.n < ETA_CAPS_MAX) u.caps.e[u.caps.n++] = (eta_cap_entry){ (uint8_t)fmt(f), rates[i] };
                 break;
             }
 }
@@ -279,6 +282,40 @@ static bool usb_path(char dev[64], char *out, size_t cap)
     return ok;
 }
 
+/* Native DSD. The descriptors say "raw data" at most; that it is DSD, and in which byte order, snd-usb-audio knows
+ * from its own list of DACs, and says in stream0. True: that is the one setting the descriptors call raw, and nothing
+ * else plays there. Anything less certain would be loud noise. */
+static bool find_dsd(const uint8_t *b, const char *dev)
+{
+    /* These switch between PCM and DSD with a request of their own (snd_usb_select_mode_quirk): TEAC and Esoteric,
+     * Denon and Marantz, Luxman (two), HiBy. ponytail: by maker, as Linux 6.18 has them; ALSA doesn't tell. */
+    static const uint16_t ask[] = { 0x0644, 0x154e, 0x1852, 0x3255, 0xc502 };
+    char id[48], path[96], line[160];
+    int sub = 0, itf = -1, alt = -1, n = 0;
+    bool ok = u.alt[3].alt;
+    for (size_t i = 0; i < sizeof ask / sizeof ask[0]; i++) if ((b[8] | b[9] << 8) == ask[i]) return false;
+    if (sscanf(dev, "hw:CARD=%47[^,],DEV=%d", id, &sub) < 1) return false;
+    snprintf(path, sizeof path, ASOUND "/%s/stream%d", id, sub);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    while (fgets(line, sizeof line, f) && strncmp(line, "Capture", 7)) {
+        if (sscanf(line, " Interface %d", &itf) == 1 || sscanf(line, " Altset %d", &alt) == 1) continue;
+        char *p = strstr(line, " Format:"), *save;
+        if (!p || !strstr(p, "DSD")) continue;
+        n++;
+        ok = ok && itf == u.as_if && alt == u.alt[3].alt;
+        int orders = 0;
+        for (p = strtok_r(p + 8, " \n", &save); p; p = strtok_r(NULL, " \n", &save)) {
+            if (!strcmp(p, "DSD_U32_BE")) { u.dsd = ETA_FMT_DSD_U32_BE; orders++; }
+            else if (!strcmp(p, "DSD_U32_LE")) { u.dsd = ETA_FMT_DSD_U32_LE; orders++; }
+            else if (strcmp(p, "SPECIAL")) ok = false;
+        }
+        ok = ok && orders == 1;
+    }
+    fclose(f);
+    return ok && n == 1;
+}
+
 /* Takes the leader DAC, for which ALSA offers `alsa`, from snd-usb-audio. NULL, or why not (ALSA plays then). */
 static const char *take(const eta_caps *alsa)
 {
@@ -297,7 +334,12 @@ static const char *take(const eta_caps *alsa)
     ssize_t n = read(u.fd, b, sizeof b);
     const char *r = NULL;
     if (n <= 0 || ioctl(u.fd, USBDEVFS_GET_SPEED) != HIGH_SPEED || !find_alts(b, (size_t)n)) r = "this DAC isn't a high speed USB Audio 2 device with feedback and nothing but one output: ALSA plays";
-    else if ((u.mem = mmap(NULL, MEM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, u.fd, 0)) == MAP_FAILED) { u.mem = NULL; r = "no USB memory: ALSA plays"; }
+    else if (!find_dsd(b, dev)) {
+        u.alt[3].alt = 0;
+        for (uint32_t i = 0; i < alsa->n; i++)
+            if (alsa->e[i].format == ETA_FMT_DSD_U32_BE || alsa->e[i].format == ETA_FMT_DSD_U32_LE) r = "this DAC's native DSD needs ALSA: ALSA plays";
+    }
+    if (!r && (u.mem = mmap(NULL, MEM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, u.fd, 0)) == MAP_FAILED) { u.mem = NULL; r = "no USB memory: ALSA plays"; }
     if (r) {
         close(u.fd);
         u.fd = -1;
@@ -465,8 +507,8 @@ static int open_(int d, eta_format f, uint32_t rate)
     if (!u.direct) return (alsa_sink.open)(d, f, rate);
     if (d) return ETA_ERR_NO_DAC;
     int k = 0;
-    while (k < 3 && (fmts[k] != f || !u.alt[k].alt)) k++;
-    if (k == 3) return ETA_ERR_UNSUPPORTED_FORMAT;
+    while (k < 4 && (fmt(k) != f || !u.alt[k].alt)) k++;
+    if (k == 4) return ETA_ERR_UNSUPPORTED_FORMAT;
     keep_out();
     halt();
     if (!u.dead && (k != u.cur || rate != u.rate)) {

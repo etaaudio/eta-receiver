@@ -31,12 +31,16 @@ static int pin = 1;                   /* the input its clock selector is on */
 static uint32_t clock_hz = 48000, asks;   /* its rate; the feedback it gives */
 static bool unplugged, no_transfers, stuck_clock;
 static int claimed, given_back;
+static int setting;                   /* the interface setting it is in */
+static char steps[64];                /* what was set on the way there: 0, r (rate), 3... */
 static struct { struct usbdevfs_urb *u; uint64_t end; } q[2][16];   /* [1]: feedback */
 static int qn[2];
 static uint64_t qend[2];
 static unsigned longest;
 static uint8_t *heard;
 static size_t nheard;
+
+static void step(const char *s) { if (strlen(steps) + 1 < sizeof steps) strcat(steps, s); }
 
 static int control_(struct usbdevfs_ctrltransfer *c)
 {
@@ -47,7 +51,7 @@ static int control_(struct usbdevfs_ctrltransfer *c)
     }
     if (c->wLength == 1) { *(uint8_t *)c->data = (uint8_t)pin; return 1; }
     if (c->bRequestType & 0x80) eta_put32(c->data, clock_hz);
-    else if (!stuck_clock) clock_hz = eta_get32(c->data);
+    else if (!stuck_clock) { clock_hz = eta_get32(c->data); step("r"); }
     return 4;
 }
 
@@ -55,6 +59,7 @@ static int submit_(struct usbdevfs_urb *x)
 {
     int k = x->endpoint >> 7;
     unsigned all = 0;
+    assert(setting && setting == u.alt[u.cur].alt);
     if (no_transfers) { errno = ENOSPC; return -1; }
     for (int i = 0; i < x->number_of_packets; i++) {
         unsigned l = x->iso_frame_desc[i].length;
@@ -99,6 +104,11 @@ static int fake_ioctl(int fd, unsigned long req, ...)
     if (req == USBDEVFS_CONTROL) return control_(a);
     if (req == USBDEVFS_SUBMITURB) return submit_(a);
     if (req == USBDEVFS_GET_SPEED) return HIGH_SPEED;
+    if (req == USBDEVFS_SETINTERFACE) {
+        assert(!qn[0] && !qn[1]);   /* never while something plays */
+        setting = (int)((struct usbdevfs_setinterface *)a)->altsetting;
+        step((char[]){ (char)('0' + setting), 0 });
+    }
     if (req == USBDEVFS_DISCONNECT_CLAIM) claimed++;
     if (req == USBDEVFS_IOCTL) given_back++;
     if (req == USBDEVFS_DISCARDURB)
@@ -109,8 +119,12 @@ static int fake_ioctl(int fd, unsigned long req, ...)
 #define AS(alt, sub, bits, max) \
     9, 4, 1, alt, 2, 1, 2, 0x20, 0,   16, 0x24, 1, 1, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,   6, 0x24, 2, 1, sub, bits, \
     7, 5, 0x01, 5, (max) & 255, (max) >> 8, 1,   8, 0x25, 1, 0, 0, 0, 0, 0,   7, 5, 0x81, 0x11, 4, 0, 4
-#define HEAD \
-    18, 1, 0, 2, 0xef, 2, 1, 64, 1, 2, 3, 4, 0, 1, 1, 2, 3, 1,                           \
+#define RAW(alt, also, max) \
+    9, 4, 1, alt, 2, 1, 2, 0x20, 0,   16, 0x24, 1, 1, 0, 1, also, 0, 0, 0x80, 2, 3, 0, 0, 0, 0,   6, 0x24, 2, 1, 4, 32, \
+    7, 5, 0x01, 5, (max) & 255, (max) >> 8, 1,   8, 0x25, 1, 0, 0, 0, 0, 0,   7, 5, 0x81, 0x11, 4, 0, 4
+#define HEAD HEAD_OF(1, 2)
+#define HEAD_OF(vl, vh) \
+    18, 1, 0, 2, 0xef, 2, 1, 64, vl, vh, 3, 4, 0, 1, 1, 2, 3, 1,                           \
     9, 2, 0, 0, 2, 1, 0, 0x80, 50,                                                       \
     9, 4, 0, 0, 0, 1, 1, 0x20, 0,                                                  /* control interface */ \
     9, 0x24, 1, 0, 2, 8, 0, 0, 0,                                                        \
@@ -137,8 +151,8 @@ static bool parse(const uint8_t *b, size_t n)   /* from a block of exactly n byt
     bool ok = find_alts(m, n);
     u.clock = ok ? find_clock(m, n, 1) : 0;
     free(m);
-    for (int k = 0; k < 3; k++)   /* whatever it said: only what the rest of the file can play */
-        assert(!u.alt[k].alt || (u.alt[k].subslot == k + 2 && u.alt[k].ch == 2 && u.alt[k].ep_out && u.alt[k].ep_fb && u.alt[k].out_max &&
+    for (int k = 0; k < 4; k++)   /* whatever it said: only what the rest of the file can play */
+        assert(!u.alt[k].alt || (u.alt[k].subslot == (k == 3 ? 4 : k + 2) && u.alt[k].ch == 2 && u.alt[k].ep_out && u.alt[k].ep_fb && u.alt[k].out_max &&
                                  u.alt[k].out_max <= 1024 && u.alt[k].out_shift <= 3 && u.alt[k].fb_shift <= 5 && u.alt[k].fb_max >= 3));
     return ok;
 }
@@ -172,10 +186,10 @@ static bool taken(void)
 static void alsa_offers(int formats, uint32_t top)
 {
     static const uint32_t r[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000 };
-    static const eta_format f[] = { ETA_FMT_S16_LE, ETA_FMT_S24_3LE, ETA_FMT_S32_LE, ETA_FMT_DSD_U32_BE };
+    static const eta_format f[] = { ETA_FMT_S16_LE, ETA_FMT_S24_3LE, ETA_FMT_S32_LE, ETA_FMT_DSD_U32_BE, ETA_FMT_DSD_U32_LE };
     alsa_has.n = 0;
-    for (int k = 0; k < 4; k++)
-        for (int i = 0; formats >> k & 1 && i < 10 && r[i] <= top; i++) alsa_has.e[alsa_has.n++] = (eta_cap_entry){ (uint8_t)f[k], r[i] };
+    for (int k = 0; k < 5; k++)
+        for (int i = 0; formats >> k & 1 && i < 10 && r[i] <= top; i++) if (k < 3 || r[i] % 88200 == 0) alsa_has.e[alsa_has.n++] = (eta_cap_entry){ (uint8_t)f[k], r[i] };
 }
 
 static uint8_t sample(uint64_t i) { return (uint8_t)((uint32_t)i * 2654435761u >> 13); }
@@ -211,6 +225,87 @@ static void play(eta_format f, uint32_t rate, uint32_t buffer_ms, int ppm)
     assert(!qn[0] && !qn[1]);
 }
 
+static void stream0(const char *formats)   /* what snd-usb-audio says of the DAC's settings: 1 S16_LE, 2 S32_LE, 3 `formats` */
+{
+    FILE *f = fopen("asound/card0/stream0", "w");
+    assert(f && fprintf(f, "Test DAC : USB Audio\n\nPlayback:\n  Status: Running\n    Interface = 1\n    Altset = 2\n"
+        "  Interface 1\n    Altset 1\n    Format: S16_LE\n    Channels: 2\n    Rates: 44100, 48000\n"
+        "  Interface 1\n    Altset 2\n    Format: S32_LE\n    Channels: 2\n"
+        "  Interface 1\n    Altset 3\n    Format: %s\n    Channels: 2\n    DSD raw: DOP=0, bitrev=0\n", formats) > 0 && !fclose(f));
+}
+
+static void native_dsd(void)
+{
+    static uint8_t s[512 * 8];
+    static const char *const names[] = { "SPECIAL DSD_U32_BE", "DSD_U32_LE" };
+    for (int le = 0; le < 2; le++) {
+        eta_format f = le ? ETA_FMT_DSD_U32_LE : ETA_FMT_DSD_U32_BE;
+        PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 0, 776));
+        stream0(names[le]);
+        alsa_offers(5 | 8 << le, 768000);
+        assert(taken() && offers(f, 88200) && offers(f, 705600) && !offers(le ? ETA_FMT_DSD_U32_BE : ETA_FMT_DSD_U32_LE, 88200));
+        for (uint32_t rate = 88200; rate <= 705600; rate *= 2) {   /* DSD64 to DSD512: every byte as it came */
+            play(f, rate, 10, 300);
+            play(f, rate, 50, -300);
+        }
+        /* PCM at the same clock rate and back: off, then the other setting, every time */
+        play(ETA_FMT_S32_LE, 176400, 20, 0);
+        assert(setting == 2);
+        steps[0] = 0;
+        play(f, 176400, 20, 0);
+        assert(setting == 3 && !strcmp(steps, "03"));
+        steps[0] = 0;
+        play(ETA_FMT_S16_LE, 44100, 20, 0);
+        assert(setting == 1 && !strcmp(steps, "0r1"));
+
+        /* what never came is DSD silence */
+        assert(!(usb_sink.open)(0, f, 88200));
+        ring_reset(&rx.ring, f, 88200);
+        memset(s, 0x5a, sizeof s);
+        ring_put(&rx.ring, 0, s, 256);
+        ring_put(&rx.ring, 512, s, 256);
+        nheard = 0;
+        usb_sink.fill(0, &rx.ring, 1200);   /* and it runs out at the end */
+        usb_sink.start(0);
+        now_ns += 100000000;
+        usb_sink.delay(0, NULL);
+        assert(nheard > 768 * 8);
+        for (size_t i = 0; i < nheard; i++) assert(heard[i] == (i / 8 < 256 || (i / 8 >= 512 && i / 8 < 768) ? 0x5a : 0x69));
+        usb_sink.stop(0);
+    }
+
+    /* not certain, so ALSA keeps the DAC and it isn't touched */
+    static const char *const unsure[] = { "S32_LE", "SPECIAL", "S32_LE DSD_U32_BE", "DSD_U32_BE DSD_U32_LE", "DSD_U16_LE",
+        "DSD_U32_BE\n  Interface 1\n    Altset 4\n    Format: DSD_U32_BE", "S32_LE\n  Interface 1\n    Altset 4\n    Format: DSD_U32_BE",
+        "S32_LE\n  Interface 2\n    Altset 3\n    Format: DSD_U32_BE", "S32_LE\nCapture:\n  Interface 1\n    Altset 3\n    Format: DSD_U32_BE" };
+    alsa_offers(5 | 8, 768000);
+    for (size_t i = 0; i < sizeof unsure / sizeof unsure[0]; i++) {
+        PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 0, 776));
+        stream0(unsure[i]);
+        assert(!taken() && !claimed);
+    }
+    unlink("asound/card0/stream0");
+    assert(!taken() && !claimed);
+    stream0(names[0]);
+    PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 1, 776));   /* PCM and raw in one setting */
+    assert(!taken() && !claimed);
+    PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), AS(3, 4, 32, 776));   /* its descriptors say PCM */
+    assert(!taken() && !claimed);
+    static const uint8_t teac[] = { HEAD_OF(0x44, 0x06), AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 0, 776) };
+    plug(teac, sizeof teac);                                        /* needs a request of its own */
+    assert(!taken() && !claimed);
+    PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 0, 392));   /* packets for less than ALSA offers */
+    assert(!taken() && given_back == 2);
+
+    /* a raw setting that ALSA doesn't call DSD: PCM as before (DoP goes as 24 bit PCM), and no DSD */
+    PLUG(AS(1, 2, 16, 388), AS(2, 4, 32, 776), RAW(3, 0, 776));
+    stream0("SPECIAL");
+    alsa_offers(5, 768000);
+    assert(taken() && !offers(ETA_FMT_DSD_U32_BE, 88200) && (usb_sink.open)(0, ETA_FMT_DSD_U32_BE, 88200) == ETA_ERR_UNSUPPORTED_FORMAT);
+    play(ETA_FMT_S32_LE, 176400, 20, 0);
+    unlink("asound/card0/stream0");
+}
+
 static void whole_dac(void)
 {
     char dir[] = "/tmp/usb_outXXXXXX";
@@ -230,7 +325,7 @@ static void whole_dac(void)
     assert(taken() && claimed == 2 && !strcmp(rx.dev[0], "hw:CARD=E2,DEV=0") && !strcmp(rx.alsa_config, rx.dev[0]));
     static const uint32_t rates[] = { 44100, 192000, 705600, 768000 }, buffers[] = { 10, 20, 50 };
     for (int i = 0; i < 4; i++) for (int k = 0; k < 3; k++) for (int b = 0; b < 3; b++) for (int ppm = -300; ppm <= 300; ppm += 300)
-        play(fmts[k], rates[i], buffers[b], ppm);
+        play(fmt(k), rates[i], buffers[b], ppm);
     assert(!alsa_opened && !usb_bad());
     usb_sink.close(0);
     assert(!u.direct && given_back == 2);
@@ -248,7 +343,7 @@ static void whole_dac(void)
     /* left to ALSA: formats only it offers, packets too small, a MIDI interface, a selector on no input */
     PLUG(AS(1, 4, 32, 776));
     alsa_offers(4 | 8, 768000);
-    assert(!taken() && given_back == 2);
+    assert(!taken() && !claimed);
     PLUG(AS(1, 4, 32, 768));
     alsa_offers(4, 768000);
     assert(!taken());
@@ -297,6 +392,7 @@ static void whole_dac(void)
     alsa_has = was;
     unplugged = false;
     assert(taken());
+    native_dsd();
     usb_sink.close(0);
     free(heard);
     unlink("asound/E2"); unlink("asound/card0/usbbus"); unlink("asound/card0/id"); unlink("usb/001/003");
