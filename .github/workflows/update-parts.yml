@@ -93,8 +93,9 @@ jobs:
           failed=$(echo "$jobs" | grep '^failure ' || true)
           if [ -z "$failed" ]; then
             [ ! -e tests/mac.sh ] || [ -z "$jobs" ] || echo "$jobs" | grep -v '^[a-z]* test / macOS' | grep -qv '^success ' \
-              || { git push -q -f origin "$SHA:refs/heads/update-parts-mac"; echo "Only the Mac test is missing: waiting for the owner's Mac."; }
+              || { git push -q -f origin "$SHA:refs/heads/update-parts-mac"; echo "Only the Mac test is missing: waiting for the owner's Mac."; waiting=1; }
             git push -q origin :refs/heads/update-parts
+            [ -z "${waiting:-}" ] || exit 0   # nothing failed
           fi
           echo "$BRANCH stays as it is. Failed: ${failed:-nothing, but not every test could run}"
           exit 1
