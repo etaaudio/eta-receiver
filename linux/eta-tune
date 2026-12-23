@@ -83,7 +83,7 @@ if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
     for c in "$S"/proc/asound/card*; do
         [ -r "$c/usbbus" ] || continue
         [ "${c##*/card}" = "$card" ] || [ "$(cat "$c/id" 2>/dev/null)" = "$card" ] || continue
-        step "USB device $(cat "$c/usbbus") for user eta" ${ETA_CHOWN:-chown} eta "$S/dev/bus/usb/$(cat "$c/usbbus")"
+        step "USB device $(cat "$c/usbbus") for user eta" "${ETA_CHOWN:-chown}" eta "$S/dev/bus/usb/$(cat "$c/usbbus")"
     done
 fi
 
