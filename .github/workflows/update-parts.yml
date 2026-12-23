@@ -1,6 +1,7 @@
 name: Update parts
 
 # Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
+# A project that keeps main for stable releases names its working branch in the repository variable UPDATE_BRANCH.
 # The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS), so one
 # change travels up by itself. It needs from the project: ci.yml with `workflow_call` and its `ref` input. If there is a
 # beta.yml, it is started after an update with `run`, this run's number: the image the tests built is in its artifacts.
@@ -16,6 +17,9 @@ permissions:
 
 concurrency: update-parts
 
+env:
+  BRANCH: ${{ vars.UPDATE_BRANCH || 'main' }}
+
 jobs:
   look:
     name: Look for newer parts
@@ -24,7 +28,7 @@ jobs:
       sha: ${{ steps.look.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
-        with: { submodules: recursive, fetch-depth: 0 }
+        with: { submodules: recursive, fetch-depth: 0, ref: '${{ env.BRANCH }}' }
       - id: look
         run: |
           msg=""
@@ -63,7 +67,7 @@ jobs:
       ref: ${{ needs.look.outputs.sha }}
 
   land:
-    name: Move main
+    name: Move the branch
     needs: [look, test]
     if: always() && needs.look.outputs.sha
     runs-on: ubuntu-latest
@@ -75,13 +79,13 @@ jobs:
         with: { ref: '${{ needs.look.outputs.sha }}', fetch-depth: 0 }
       - if: needs.test.result == 'success'
         run: |
-          git push origin "$SHA:refs/heads/main"   # refused if main moved meanwhile: the next hour tries again
+          git push origin "$SHA:refs/heads/$BRANCH"   # refused if it moved meanwhile: the next hour tries again
           git push -q origin :refs/heads/update-parts
-          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref main -f run="$GITHUB_RUN_ID"
+          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID"
       - if: needs.test.result != 'success'
         run: |
           # No free runner is not a failed test: forget the attempt, so the next hour tries again.
           failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.conclusion=="failure")|.name')
           [ -n "$failed" ] || git push -q origin :refs/heads/update-parts
-          echo "main stays as it is. Failed: ${failed:-nothing, but not every test could run}"
+          echo "$BRANCH stays as it is. Failed: ${failed:-nothing, but not every test could run}"
           exit 1
