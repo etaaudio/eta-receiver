@@ -5,8 +5,9 @@
  * per interrupt instead of a fraction of one, and 4-12 ms queued, so packets may come later. The
  * DAC's explicit feedback sets how many frames each packet carries.
  *
- * Whatever it can't drive (several DACs, no feedback endpoint, UAC1, no permission) plays through
- * ALSA as always: every call here passes on to alsa_sink then. The polling thread submits and
+ * Whatever it can't drive (several DACs, no feedback endpoint, UAC1, no permission, formats only ALSA
+ * offers, more audio or MIDI interfaces) plays through ALSA as always: every call here passes on to
+ * alsa_sink then. So does a DAC that was taken and then failed, until another output is chosen. The polling thread submits and
  * reaps transfers (short system calls; it never waits for the DAC); the helper opens and closes,
  * with the same live/busy handshake as alsa_out.c. The DAC goes back to snd-usb-audio on close;
  * after a crash eta-tune gives it back. */
@@ -29,6 +30,10 @@
 #define XFER_BYTES (MAX_PACKS * 1024)
 #define MEM_BYTES ((size_t)(N_OUT + N_FB) * XFER_BYTES)
 #define HIGH_SPEED 3
+#ifndef ASOUND
+#define ASOUND "/proc/asound"   /* the test has its own two */
+#define USBDEV "/dev/bus/usb"
+#endif
 
 typedef struct {
     uint8_t alt, ep_out, ep_fb, subslot, bits, ch, term;
@@ -42,6 +47,7 @@ static struct {
     _Atomic bool direct;         /* the DAC is ours; false: ALSA plays */
     int fd, ac_if, as_if, clock;
     char dev[64], name[64];      /* rx.dev[0] and its name when it was taken */
+    char refused[64];            /* it was taken and couldn't be driven: left to ALSA */
     int card;
     usb_alt alt[3];              /* S16_LE, S24_3LE, S32_LE; alt 0: not offered */
     eta_caps caps;
@@ -53,6 +59,8 @@ static struct {
     _Atomic bool live;
     _Atomic int busy;
     _Atomic uint32_t fill_ms, bad;
+    _Atomic bool dead;           /* the DAC doesn't take transfers any more: the helper lets go of it */
+    _Atomic bool odd_fb;         /* it asked for a rate far from the one that plays */
     /* polling thread (or the helper while !live) */
     xfer x[N_OUT + N_FB];
     unsigned head, count, ready;  /* transfers in order from head: count holding frames, ready of them full */
@@ -62,7 +70,7 @@ static struct {
     uint64_t xfer_ns;             /* how long one transfer lasts */
     uint64_t looked;              /* when finished transfers were last looked for */
     uint64_t queued;              /* frames in transfers not yet played, the one being filled included */
-    bool running, dead;
+    bool running;
 } u = { .fd = -1, .cur = -1 };
 
 static const eta_format fmts[3] = { ETA_FMT_S16_LE, ETA_FMT_S24_3LE, ETA_FMT_S32_LE };
@@ -74,10 +82,17 @@ static void say(const char *why)   /* once per reason: caps() runs every second 
     fprintf(stderr, "eta-rx: direct USB: %s\n", why);
 }
 
+static int control(uint8_t type, uint8_t req, uint16_t value, uint16_t index, void *data, uint16_t len)
+{
+    struct usbdevfs_ctrltransfer c = { type, req, value, index, len, 1000, data };
+    return ioctl(u.fd, USBDEVFS_CONTROL, &c);
+}
+
 /* ---- descriptors (untrusted: they come from the device) ---- */
 static unsigned ep_bytes(const uint8_t *d) { unsigned w = d[4] | d[5] << 8; return (w & 0x7ff) * (1 + (w >> 11 & 3)); }
 
-static int find_clock(const uint8_t *b, size_t n, int term)   /* a terminal's clock source; 0: none */
+/* A terminal's clock source; 0: none. A selector is asked which input it is on (the interface is ours by then). */
+static int find_clock(const uint8_t *b, size_t n, int term)
 {
     int id = 0;
     for (int hop = 0; hop < 4; hop++) {
@@ -89,7 +104,9 @@ static int find_clock(const uint8_t *b, size_t n, int term)   /* a terminal's cl
             if (!hop && d[2] == 0x03 && d[0] >= 12 && d[3] == term) next = d[8];   /* output terminal */
             if (hop && d[3] == id) {
                 if (d[2] == 0x0a && d[0] == 8) return id;                           /* clock source */
-                if (d[2] == 0x0b && d[0] >= 8) next = d[5];                         /* selector: its first input */
+                uint8_t pin = 0;                                                    /* selector: 1 is its first input */
+                if (d[2] == 0x0b && control(0xa1, 1, 0x0100, (uint16_t)(id << 8 | u.ac_if), &pin, 1) == 1 &&
+                    pin && pin <= d[4] && pin + 4 < d[0]) next = d[4 + pin];
                 if (d[2] == 0x0c && d[0] == 7) next = d[4];                         /* multiplier */
             }
         }
@@ -99,7 +116,8 @@ static int find_clock(const uint8_t *b, size_t n, int term)   /* a terminal's cl
     return 0;
 }
 
-/* Fills u.ac_if, as_if, clock and alt[] from device + configuration descriptors. */
+/* Fills u.ac_if, as_if and alt[] from device + configuration descriptors. False: not a DAC for this file, or one
+ * with more audio or MIDI interfaces, which snd-usb-audio wouldn't get back whole. */
 static bool find_alts(const uint8_t *b, size_t n)
 {
     usb_alt c = { 0 };
@@ -107,18 +125,16 @@ static bool find_alts(const uint8_t *b, size_t n)
     bool as = false, pcm = false;
     memset(u.alt, 0, sizeof u.alt);
     u.ac_if = u.as_if = -1;
-    u.clock = 0;
     for (size_t i = 0;;) {
         bool end = i + 2 > n || b[i] < 2 || i + b[i] > n;
         const uint8_t *d = b + i;
         if (end || d[1] == 4) {   /* a new interface setting: is the one before it usable? */
             int k = c.subslot - 2;
-            if (as && pcm && c.ch == 2 && c.ep_out && c.ep_fb && k >= 0 && k <= 2 && c.bits == c.subslot * 8 && c.out_max && c.out_max <= 1024 &&
-                c.out_shift <= 3 && c.fb_shift <= 5 && c.fb_max >= 3 && !u.alt[k].alt && (u.as_if < 0 || u.as_if == as_if)) {
+            if (as && pcm && c.ch == 2 && c.ep_out && c.ep_fb && k >= 0 && k <= 2 && c.bits <= c.subslot * 8 && c.bits >= (k ? 24 : 16) && c.out_max && c.out_max <= 1024 &&
+                c.out_shift <= 3 && c.fb_shift <= 5 && c.fb_max >= 3 && c.bits > u.alt[k].bits && (u.as_if < 0 || u.as_if == as_if)) {
                 u.alt[k] = c;
                 u.as_if = as_if;
                 u.ac_if = ac;
-                if (!u.clock) u.clock = find_clock(b, n, c.term);
             }
             as = false;
             if (end) break;
@@ -140,16 +156,12 @@ static bool find_alts(const uint8_t *b, size_t n)
         }
         i += b[i];
     }
-    return u.as_if >= 0 && u.ac_if >= 0 && u.clock;
+    for (size_t i = 0; i + 2 <= n && b[i] >= 2 && i + b[i] <= n; i += b[i])
+        if (b[i + 1] == 4 && b[i] >= 9 && b[i + 5] == 1 && b[i + 2] != u.ac_if && b[i + 2] != u.as_if) return false;
+    return u.as_if >= 0 && u.ac_if >= 0;
 }
 
 /* ---- the device: helper ---- */
-static int control(uint8_t type, uint8_t req, uint16_t value, uint16_t index, void *data, uint16_t len)
-{
-    struct usbdevfs_ctrltransfer c = { type, req, value, index, len, 1000, data };
-    return ioctl(u.fd, USBDEVFS_CONTROL, &c);
-}
-
 static int set_alt(int alt)
 {
     struct usbdevfs_setinterface s = { (unsigned)u.as_if, (unsigned)alt };
@@ -168,18 +180,22 @@ static bool set_rate(uint32_t rate)
     uint8_t w[4];
     eta_put32(w, rate);
     control(0x21, 1, 0x0100, (uint16_t)(u.clock << 8 | u.ac_if), w, 4);
-    struct timespec ts = { 0, 50000000 };   /* clocks need a moment to settle */
-    nanosleep(&ts, NULL);
-    return clock_rate() == rate;
+    for (int i = 0; i < 10; i++) {   /* clocks need a moment to settle */
+        struct timespec ts = { 0, 50000000 };
+        nanosleep(&ts, NULL);
+        if (clock_rate() == rate) return true;
+    }
+    return false;
 }
 
 static uint32_t nominal_fb(uint32_t rate) { return (uint32_t)(((uint64_t)rate << 16) / 8000); }
 
-/* Fits the packets, 1/8 over the rate as the feedback may ask for. */
+static unsigned pack_frames(const usb_alt *a) { return a->out_max / (a->subslot * 2u); }   /* the most a packet holds */
+
+/* Fits the packets, with a frame to spare for a DAC that runs fast (take_fb never asks for more than fits). */
 static bool rate_fits(const usb_alt *a, uint32_t rate)
 {
-    uint64_t most = ((uint64_t)(nominal_fb(rate) + nominal_fb(rate) / 8) << a->out_shift) + 0xffff;
-    return (most >> 16) * a->subslot * 2 <= a->out_max;
+    return ((((uint64_t)nominal_fb(rate) << a->out_shift) + 0xffff) >> 16) + 1 <= pack_frames(a);
 }
 
 static void read_caps(void)   /* the clock's rates x the formats */
@@ -200,6 +216,12 @@ static void read_caps(void)   /* the clock's rates x the formats */
             }
 }
 
+static bool has(const eta_caps *c, eta_cap_entry e)
+{
+    for (uint32_t i = 0; i < c->n; i++) if (c->e[i].format == e.format && c->e[i].rate == e.rate) return true;
+    return false;
+}
+
 static void give_back(void)
 {
     if (u.fd < 0) return;
@@ -218,39 +240,63 @@ static void give_back(void)
     u.direct = false;
 }
 
-/* "hw:CARD=E2,DEV=0" -> /dev/bus/usb/001/003. False: not a USB DAC. */
-static bool usb_path(const char *dev, char *out, size_t cap)
+/* Lets go of a DAC that failed. Unless it was unplugged, ALSA plays it from now on. Nothing is under way (halt). */
+static void drop(void)
 {
-    char id[48] = "", path[96], line[16] = "";
-    int num, bus, addr;
+    void *b;
+    if (ioctl(u.fd, USBDEVFS_REAPURBNDELAY, &b) && errno == ENODEV) say("the DAC is gone");
+    else {
+        snprintf(u.refused, sizeof u.refused, "%s", u.dev);
+        say("the DAC stopped taking sound this way: ALSA plays, until another output is chosen or eta-rx starts again");
+    }
+    give_back();
+}
+
+/* "hw:CARD=E2,DEV=0" -> /dev/bus/usb/001/003. False: not a USB DAC. "hw:1" becomes the first form: the numbers
+ * may change while the DAC is away from ALSA. */
+static bool usb_path(char dev[64], char *out, size_t cap)
+{
+    char id[48] = "", path[96], line[48] = "";
+    int num = -1, sub = 0, bus, addr;
     const char *c = strstr(dev, "CARD=");
     if (c) snprintf(id, sizeof id, "%.*s", (int)strcspn(c + 5, ","), c + 5);
-    else if (sscanf(dev, "hw:%d", &num) == 1) snprintf(id, sizeof id, "card%d", num);
+    else if (sscanf(dev, "hw:%d,%d", &num, &sub) >= 1) snprintf(id, sizeof id, "card%d", num);
     if (!id[0] || strchr(id, '/')) return false;
-    snprintf(path, sizeof path, "/proc/asound/%s/usbbus", id);
+    snprintf(path, sizeof path, ASOUND "/%s/usbbus", id);
     FILE *f = fopen(path, "r");
     if (!f) return false;
     bool ok = fgets(line, sizeof line, f) && sscanf(line, "%d/%d", &bus, &addr) == 2;
     fclose(f);
-    if (ok) snprintf(out, cap, "/dev/bus/usb/%03d/%03d", bus, addr);
+    if (!ok) return false;
+    snprintf(out, cap, USBDEV "/%03d/%03d", bus, addr);
+    if (num < 0) return true;
+    snprintf(path, sizeof path, ASOUND "/%s/id", id);
+    if (!(f = fopen(path, "r"))) return false;
+    ok = fgets(line, 32, f) && line[0] != '\n';
+    fclose(f);
+    line[strcspn(line, "\n")] = 0;
+    if (ok) snprintf(dev, 64, "hw:CARD=%s,DEV=%d", line, sub);
     return ok;
 }
 
-/* Takes the leader DAC from snd-usb-audio. NULL, or why not (ALSA plays then). */
-static const char *take(void)
+/* Takes the leader DAC, for which ALSA offers `alsa`, from snd-usb-audio. NULL, or why not (ALSA plays then). */
+static const char *take(const eta_caps *alsa)
 {
     static uint8_t b[16384];
     static char why[160];
-    char path[64];
+    char path[64], dev[64];
     if (rx.ndev != 1) return "several DACs in use: they play through ALSA";
-    if (!usb_path(rx.dev[0], path, sizeof path)) return "not a USB DAC: it plays through ALSA";
+    snprintf(dev, sizeof dev, "%s", rx.dev[0]);
+    if (!strcmp(dev, u.refused)) return "this DAC couldn't be driven before: ALSA plays";
+    u.refused[0] = 0;
+    if (!usb_path(dev, path, sizeof path)) return "not a USB DAC: it plays through ALSA";
     if ((u.fd = open(path, O_RDWR | O_CLOEXEC)) < 0) {
         snprintf(why, sizeof why, "can't open %s (%s): ALSA plays", path, strerror(errno));
         return why;
     }
     ssize_t n = read(u.fd, b, sizeof b);
     const char *r = NULL;
-    if (n <= 0 || ioctl(u.fd, USBDEVFS_GET_SPEED) != HIGH_SPEED || !find_alts(b, (size_t)n)) r = "this DAC isn't a high speed USB Audio 2 device with feedback: ALSA plays";
+    if (n <= 0 || ioctl(u.fd, USBDEVFS_GET_SPEED) != HIGH_SPEED || !find_alts(b, (size_t)n)) r = "this DAC isn't a high speed USB Audio 2 device with feedback and nothing but one output: ALSA plays";
     else if ((u.mem = mmap(NULL, MEM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, u.fd, 0)) == MAP_FAILED) { u.mem = NULL; r = "no USB memory: ALSA plays"; }
     if (r) {
         close(u.fd);
@@ -259,7 +305,7 @@ static const char *take(void)
     }
     int cards = -1;   /* its number, for the output lists */
     rx_output o[16];
-    for (int i = alsa_outputs(o, 16) - 1; i >= 0; i--) if (!strcmp(o[i].id, rx.dev[0])) cards = o[i].card;
+    for (int i = alsa_outputs(o, 16) - 1; i >= 0; i--) if (!strcmp(o[i].id, dev)) cards = o[i].card;
     for (int i = 0; i < N_OUT + N_FB; i++) {
         u.x[i] = (xfer){ .buf = u.mem + (size_t)i * XFER_BYTES, .fb = i >= N_OUT };
         u.x[i].u = calloc(1, sizeof *u.x[i].u + MAX_PACKS * sizeof(struct usbdevfs_iso_packet_desc));
@@ -271,12 +317,23 @@ static const char *take(void)
         if (ioctl(u.fd, USBDEVFS_DISCONNECT_CLAIM, &c)) { snprintf(why, sizeof why, "can't take the DAC (%s): ALSA plays", strerror(errno)); r = why; }
     }
     if (!r) {
+        int k = u.alt[0].alt ? 0 : u.alt[1].alt ? 1 : 2;
         set_alt(0);
-        read_caps();
-        if (!u.caps.n) r = "the DAC lists no usable rate: ALSA plays";
+        u.clock = find_clock(b, (size_t)n, u.alt[k].term);
+        u.caps.n = 0;
+        if (u.clock) read_caps();
+        else r = "this DAC's clock can't be found: ALSA plays";
+        for (uint32_t i = 0; i < alsa->n && !r; i++)
+            if (!has(&u.caps, alsa->e[i])) {
+                snprintf(why, sizeof why, "it can't play all this DAC takes (format 0x%02x at %u Hz): ALSA plays", alsa->e[i].format, alsa->e[i].rate);
+                r = why;
+            }
+        u.caps = *alsa;   /* no more than ALSA either: it knows some DACs' faults */
     }
     if (r) { give_back(); return r; }
-    snprintf(u.dev, sizeof u.dev, "%s", rx.dev[0]);
+    if (!strcmp(rx.alsa_config, rx.dev[0])) snprintf(rx.alsa_config, sizeof rx.alsa_config, "%s", dev);   /* dac_label goes by it */
+    snprintf(rx.dev[0], sizeof rx.dev[0], "%s", dev);
+    snprintf(u.dev, sizeof u.dev, "%s", dev);
     snprintf(u.name, sizeof u.name, "%s", rx.dac_name);
     u.card = cards;
     u.direct = true;
@@ -308,17 +365,20 @@ static void submit_fb(xfer *x)
 /* The average of a feedback transfer's valid values: 16.16 frames a microframe. */
 static void take_fb(const xfer *x)
 {
+    const usb_alt *a = &u.alt[u.cur];
+    uint32_t most = (uint32_t)(((uint64_t)pack_frames(a) << 16) >> a->out_shift);
     uint64_t sum = 0;
-    unsigned n = 0, off = 0;
+    unsigned n = 0, odd = 0, off = 0;
     for (int i = 0; i < x->u->number_of_packets; off += x->u->iso_frame_desc[i].length, i++) {
         const struct usbdevfs_iso_packet_desc *p = &x->u->iso_frame_desc[i];
         if (p->status || p->actual_length < 3) continue;
         uint32_t f = x->buf[off] | (uint32_t)x->buf[off + 1] << 8 | (uint32_t)x->buf[off + 2] << 16 | (p->actual_length > 3 ? (uint32_t)x->buf[off + 3] << 24 : 0);
-        if (f < u.nominal - u.nominal / 8 || f > u.nominal + u.nominal / 8) continue;
-        sum += f;
+        if (f < u.nominal - u.nominal / 8 || f > u.nominal + u.nominal / 8) { odd += f != 0; continue; }   /* 0: not running yet */
+        sum += f < most ? f : most;
         n++;
     }
     if (n) u.fb = (uint32_t)((sum + n / 2) / n);
+    else if (odd) atomic_store_explicit(&u.odd_fb, true, memory_order_relaxed);
 }
 
 static void reap(uint64_t now)
@@ -390,11 +450,11 @@ static void caps(eta_caps *c)
         if (!u.dead && clock_rate()) { *c = u.caps; snprintf(rx.dac_name, sizeof rx.dac_name, "%s", u.name); return; }
         keep_out();
         halt();
-        give_back();
+        drop();
     }
     alsa_sink.caps(c);   /* names the DAC too */
     if (!c->n) return;
-    const char *why = take();
+    const char *why = take(c);
     if (why) { say(why); return; }
     *c = u.caps;
     say("in use: the DAC is ETA's alone");
@@ -411,16 +471,14 @@ static int open_(int d, eta_format f, uint32_t rate)
     halt();
     if (!u.dead && (k != u.cur || rate != u.rate)) {
         u.cur = -1;
-        if (set_alt(0) || !set_rate(rate) || set_alt(u.alt[k].alt)) {
-            if (errno == ENODEV || errno == ENOENT) u.dead = true;
-            else return ETA_ERR_UNSUPPORTED_FORMAT;
-        } else {
+        if (set_alt(0) || !set_rate(rate) || set_alt(u.alt[k].alt)) u.dead = true;
+        else {
             u.cur = k;
             u.rate = rate;
             u.nominal = u.fb = nominal_fb(rate);
         }
     }
-    if (u.dead) { give_back(); return ETA_ERR_NO_DAC; }
+    if (u.dead) { drop(); return ETA_ERR_NO_DAC; }   /* the helper looks for the DAC again in a second: ALSA has it then */
     uint32_t b = atomic_load(&rx.buffer_us) / 1000;   /* 3 x 4 ms queued, 3 x 2 for small buffers, 4 x 1 for the smallest */
     atomic_store(&u.fill_ms, b >= 40 ? 12 : b >= 15 ? 6 : 4);
     u.packs = (b >= 40 ? 32u : b >= 15 ? 16u : 8u) >> u.alt[k].out_shift;
@@ -528,6 +586,12 @@ bool usb_held(rx_output *o)   /* the DAC ETA holds: ALSA doesn't list it meanwhi
         o->card = u.card;
     }
     return true;
+}
+
+bool usb_lost(void)   /* helper, all the time: the DAC failed while it played */
+{
+    if (atomic_exchange(&u.odd_fb, false)) say("the DAC asks for a rate far from the one that plays: ignored");
+    return u.direct && u.dead;
 }
 
 uint32_t usb_bad(void) { return atomic_load_explicit(&u.bad, memory_order_relaxed); }

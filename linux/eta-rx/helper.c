@@ -1166,6 +1166,10 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             send_status(&s);
             h.next_status = now + 100 * MS;
         }
+        if (h.caps.n && usb_lost()) {
+            fprintf(stderr, "eta-rx: the DAC stopped\n");
+            dac_lost();
+        }
         if (!h.caps.n && now >= h.next_dac_try) {   /* no DAC (absent or busy): retry every second (SPEC 12.3) */
             h.next_dac_try = now + 1000 * MS;
             rx.sink->caps(&h.caps);

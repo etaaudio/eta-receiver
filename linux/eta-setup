@@ -226,9 +226,25 @@ hat_check() {
     fi
 }
 
+usb_held() {   # eta-rx drives a USB DAC itself (usb_direct): the DAC has no sound card meanwhile
+    for i in "$SYS"/bus/usb/devices/*:*; do
+        [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] || continue
+        case $(readlink "$i/driver" 2>/dev/null) in */usbfs) return 0 ;; esac
+    done
+    return 1
+}
+
 choose_dac() {
     echo
     echo "DAC (sound output):"
+    if usb_held; then
+        st=$(conf_get "$CONF" state_dir)
+        DAC=$(cat "$ROOT${st:-/var/lib/eta-rx}/output" 2>/dev/null)
+        DAC=${DAC:-$(conf_get "$CONF" alsa_device)} DAC_CLASS=usb DAC_NAME="" LABEL=""
+        ok "DAC $DAC, which eta-rx is driving directly over USB now"
+        note "to choose another one, stop eta-rx first (then the DAC shows in the list), or use eta-tui"
+        return
+    fi
     dacs=$(list_dacs | sort -k1,1nr -k2,2n)
     if [ -z "$dacs" ]; then
         warn "no sound output found. Plug in the USB DAC (or fit the HAT), then run eta-setup again."
@@ -584,7 +600,8 @@ check() {
         else ok "interface $i"; fi
         card=$(echo "$d" | sed -n 's/^hw:\(CARD=\)\{0,1\}\([^,]*\).*/\2/p')
         if [ -z "$d" ]; then warn "no alsa_device in /etc/eta-rx.conf"
-        elif [ -n "$card" ] && ! grep -qs "^ *$card \[\|\[$card *\]" "$PROC/asound/cards"; then warn "DAC $d isn't present"
+        elif [ -n "$card" ] && ! grep -qs "^ *$card \[\|\[$card *\]" "$PROC/asound/cards"; then
+            if usb_held; then ok "DAC $d, driven by eta-rx directly over USB"; else warn "DAC $d isn't present"; fi
         else ok "DAC $d$( [ -n "$(conf_get "$CONF" dac_label)" ] && echo " shown as \"$(conf_get "$CONF" dac_label)\"")"; fi
         st=$ROOT$(conf_get "$CONF" state_dir)
         [ "$st" != "$ROOT" ] || st=$ROOT/var/lib/eta-rx
