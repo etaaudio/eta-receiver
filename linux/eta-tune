@@ -68,6 +68,18 @@ else
     log "cpu $POLL's kernel threads weren't raised; eta-rx will refuse busy mode"
 fi
 
+# 2c. usb_direct: eta-rx (user eta) opens the DAC's USB device itself. After a crash the DAC may
+#     still have no driver: give it back to snd-usb-audio first, so it can be found by its card.
+if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
+    for i in "$S"/sys/bus/usb/devices/*:*; do
+        [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] && [ ! -e "$i/driver" ] || continue
+        echo "${i##*/}" > "$S/sys/bus/usb/drivers_probe" 2>/dev/null && log "ok: ${i##*/} back to its driver"
+    done
+    for c in "$S"/proc/asound/card*/usbbus; do
+        [ -r "$c" ] && step "USB device $(cat "$c") for user eta" chown eta "$S/dev/bus/usb/$(cat "$c")"
+    done
+fi
+
 # 3-4. The network card's and the DAC's interrupts on irq_cpu, irqbalance stopped so they stay
 #      there. Some can't be moved (Pi 4: USB sits behind the PCIe bridge, whose interrupts all
 #      share one parent): those only have to stay off poll_cpu.

@@ -91,6 +91,12 @@ Keep the DAC open between streams, from the first one on, so that no other playe
 machine can take it.
 Off: let go of it 5 seconds after a stream ends.
 .TP
+.BR usb_direct " (off)"
+Experimental, with
+.BR "hog = on" :
+drive a USB DAC (USB Audio 2) without ALSA: fewer interrupts, and buffers of 10 ms or more.
+A DAC it can't drive plays through ALSA.
+.TP
 .BR remote_control " (on)"
 Let paired senders change
 .B buffer_ms

@@ -95,8 +95,8 @@ static bool saw(const rx_addr *src, const eta_tlv_index *t)
 }
 
 /* The smallest level offered (revision 1.12): 1 ms played clean through ALSA in busy mode on a Pi 4, 0.75 ran dry.
- * Simulated DACs offer every size, for tests. */
-static uint32_t smallest_us(void) { return rx.sink == &sim_sink ? 350 : rx.busy ? 1000 : ETA_BUFFER_MIN_MS * 1000; }
+ * Direct USB output queues 4 ms at least, so not there. Simulated DACs offer every size, for tests. */
+static uint32_t smallest_us(void) { return rx.sink == &sim_sink ? 350 : rx.busy && rx.sink != &usb_sink ? 1000 : ETA_BUFFER_MIN_MS * 1000; }
 
 /* Senders unpaired here one by one: pair_all leaves them out until someone lets them in, or a restart. */
 static bool kept_out(const uint8_t *id)
@@ -227,7 +227,7 @@ static void send_caps(const rx_addr *dst)
     eta_put32(bu, us);
     eta_put32(bu + 4, smallest_us());
     ADD(ETA_TAG_BUFFER_US, bu, 8);   /* revision 1.12 */
-    if (rx.sink == &alsa_sink) {   /* SPEC 1.5: the devices a sender may switch to with SET (at most 8, names cut to 40) */
+    if (rx.sink != &sim_sink) {   /* SPEC 1.5: the devices a sender may switch to with SET (at most 8, names cut to 40) */
         rx_output o[8];
         uint8_t e[255];
         int k = alsa_outputs(o, 8);
@@ -722,7 +722,7 @@ static int build_status(char *o, size_t cap)
     P("]");
     P(",\"dac\":{\"name\":");
     if (rx.dac_name[0]) S(rx.dac_name); else P("null");
-    P(",\"output\":\"%s\"},\"dacs\":[", rx.sink == &sim_sink ? "simulated" : "alsa");
+    P(",\"output\":\"%s\",\"usb_bad\":%u},\"dacs\":[", rx.sink == &sim_sink ? "simulated" : usb_held(NULL) ? "usb" : "alsa", usb_bad());
     for (int d = 0; d < rx.ndev; d++) {   /* revision 1.10: every DAC in use, the leader first */
         bool on = h.st == STREAMING && s.cfg_seq == c.seq && c.dacs >> d & 1;
         P("%s{\"id\":", d ? "," : "");
@@ -915,7 +915,7 @@ static int switch_output(const char *arg, char *o, size_t cap)
     char ids[RX_MAX_DACS][64];
     int n = rx_parse_devs(arg, ids, RX_MAX_DACS);
     if (n < 1) return ok_reply(o, cap, "1 to 4 outputs, space-separated");
-    if (rx.sink != &alsa_sink) return ok_reply(o, cap, "simulated DACs (--no-alsa): set sim_ppm instead");
+    if (rx.sink == &sim_sink) return ok_reply(o, cap, "simulated DACs (--no-alsa): set sim_ppm instead");
     const char *err = apply_output(ids, n);
     return ok_reply(o, cap, err ? err : h.caps.n ? NULL : "switched; the device is busy or offers no usable format (retrying every second)");
 }
@@ -1098,7 +1098,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
     }
     char ob[RX_MAX_DACS * 64 + 1], od[RX_MAX_DACS][64];
     ssize_t ol = eta_state_load(h.output_path, ob, sizeof ob - 1);
-    if (ol > 0 && rx.sink == &alsa_sink) {   /* DACs chosen with `output` win over the config file */
+    if (ol > 0 && rx.sink != &sim_sink) {   /* DACs chosen with `output` win over the config file */
         ob[ol] = 0;
         int n = rx_parse_devs(ob, od, RX_MAX_DACS);
         if (n > 0) {
@@ -1177,7 +1177,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                 }
             }
         }
-        if (h.paired && rx.sink == &alsa_sink && now >= h.next_outputs) {   /* SPEC 1.5: a device came or went: */
+        if (h.paired && rx.sink != &sim_sink && now >= h.next_outputs) {   /* SPEC 1.5: a device came or went: */
             h.next_outputs = now + 2000 * MS;                               /* the paired senders' DAC lists follow */
             rx_output o[8];
             int k = alsa_outputs(o, 8);
