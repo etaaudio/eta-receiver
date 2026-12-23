@@ -1,0 +1,87 @@
+name: Update parts
+
+# Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
+# The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS), so one
+# change travels up by itself. It needs from the project: ci.yml with `workflow_call` and its `ref` input. If there is a
+# beta.yml, it is started after an update (the OS projects build an image with it).
+# ponytail: looks once an hour, because a repository can't start another one's workflows without a secret key.
+# ponytail: trusts that a part's main is tested: changes get there by pull request, or by this.
+on:
+  schedule: [{ cron: '17 * * * *' }]
+  workflow_dispatch:   # also tries again an update that failed
+
+permissions:
+  contents: write
+  actions: write   # start beta.yml
+
+concurrency: update-parts
+
+jobs:
+  look:
+    name: Look for newer parts
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.look.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { submodules: recursive, fetch-depth: 0 }
+      - id: look
+        run: |
+          msg=""
+          for p in $(git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2); do
+            git -C "$p" fetch -q origin main
+            old=$(git -C "$p" rev-parse HEAD) new=$(git -C "$p" rev-parse FETCH_HEAD)
+            [ "$old" != "$new" ] || continue
+            git -C "$p" merge-base --is-ancestor "$old" "$new" || { echo "$p: linked to a commit that isn't in its main; left alone"; continue; }
+            msg="$msg$p $(git -C "$p" rev-parse --short "$new"):
+          $(git -C "$p" fetch -q --unshallow 2>/dev/null; git -C "$p" log --format='- %s' "$old..$new")
+
+          "
+            git -C "$p" checkout -q "$new" && git -C "$p" submodule -q update --init --recursive
+            git add "$p"
+          done
+          [ -n "$msg" ] || { echo "Every part is up to date."; exit 0; }
+          # ETA links to two parts that must carry the same protocol: until both have it, wait.
+          [ ! -e packaging/check-parts.sh ] || sh packaging/check-parts.sh || { echo "The parts are not in step yet."; exit 0; }
+          # update-parts is left behind by an update that failed: the same one is not tried every hour.
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && git fetch -q origin update-parts 2>/dev/null \
+            && [ "$(git rev-parse FETCH_HEAD^{tree} FETCH_HEAD^)" = "$(git write-tree; git rev-parse HEAD)" ]; then
+            echo "This update failed before. Run this workflow by hand to try it again."; exit 0
+          fi
+          git config user.name "ETA Audio"
+          git config user.email 361787505+etaaudio@users.noreply.github.com
+          git commit -q -m "Update parts" -m "$msg"
+          git push -q -f origin HEAD:refs/heads/update-parts
+          git log -1 --format=%B
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: look
+    if: needs.look.outputs.sha
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.look.outputs.sha }}
+
+  land:
+    name: Move main
+    needs: [look, test]
+    if: always() && needs.look.outputs.sha
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.look.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { ref: '${{ needs.look.outputs.sha }}', fetch-depth: 0 }
+      - if: needs.test.result == 'success'
+        run: |
+          git push origin "$SHA:refs/heads/main"   # refused if main moved meanwhile: the next hour tries again
+          git push -q origin :refs/heads/update-parts
+          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref main
+      - if: needs.test.result != 'success'
+        run: |
+          # No free runner is not a failed test: forget the attempt, so the next hour tries again.
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.conclusion=="failure")|.name')
+          [ -n "$failed" ] || git push -q origin :refs/heads/update-parts
+          echo "main stays as it is. Failed: ${failed:-nothing, but not every test could run}"
+          exit 1
