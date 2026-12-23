@@ -1,9 +1,10 @@
 name: Update parts
 
 # Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
+# A project that keeps main for stable releases names its working branch in the repository variable UPDATE_BRANCH.
 # The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS), so one
 # change travels up by itself. It needs from the project: ci.yml with `workflow_call` and its `ref` input. If there is a
-# beta.yml, it is started after an update (the OS projects build an image with it).
+# beta.yml, it is started after an update with `run`, this run's number: the image the tests built is in its artifacts.
 # ponytail: looks once an hour, because a repository can't start another one's workflows without a secret key.
 # ponytail: trusts that a part's main is tested: changes get there by pull request, or by this.
 on:
@@ -16,6 +17,9 @@ permissions:
 
 concurrency: update-parts
 
+env:
+  BRANCH: ${{ vars.UPDATE_BRANCH || 'main' }}
+
 jobs:
   look:
     name: Look for newer parts
@@ -24,7 +28,7 @@ jobs:
       sha: ${{ steps.look.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
-        with: { submodules: recursive, fetch-depth: 0 }
+        with: { submodules: recursive, fetch-depth: 0, ref: '${{ env.BRANCH }}' }
       - id: look
         run: |
           msg=""
@@ -43,11 +47,14 @@ jobs:
           [ -n "$msg" ] || { echo "Every part is up to date."; exit 0; }
           # ETA links to two parts that must carry the same protocol: until both have it, wait.
           [ ! -e packaging/check-parts.sh ] || sh packaging/check-parts.sh || { echo "The parts are not in step yet."; exit 0; }
-          # update-parts is left behind by an update that failed: the same one is not tried every hour.
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && git fetch -q origin update-parts 2>/dev/null \
-            && [ "$(git rev-parse FETCH_HEAD^{tree} FETCH_HEAD^)" = "$(git write-tree; git rev-parse HEAD)" ]; then
-            echo "This update failed before. Run this workflow by hand to try it again."; exit 0
-          fi
+          # An update that failed stays on update-parts, one that waits for the owner's Mac on update-parts-mac:
+          # the same one is not tried every hour.
+          for b in update-parts update-parts-mac; do
+            if [ "$GITHUB_EVENT_NAME" = schedule ] && git fetch -q origin $b 2>/dev/null \
+              && [ "$(git rev-parse FETCH_HEAD^{tree} FETCH_HEAD^)" = "$(git write-tree; git rev-parse HEAD)" ]; then
+              echo "This update is already on $b. Run this workflow by hand to try it again."; exit 0
+            fi
+          done
           git config user.name "ETA Audio"
           git config user.email 361787505+etaaudio@users.noreply.github.com
           git commit -q -m "Update parts" -m "$msg"
@@ -63,7 +70,7 @@ jobs:
       ref: ${{ needs.look.outputs.sha }}
 
   land:
-    name: Move main
+    name: Move the branch
     needs: [look, test]
     if: always() && needs.look.outputs.sha
     runs-on: ubuntu-latest
@@ -75,13 +82,20 @@ jobs:
         with: { ref: '${{ needs.look.outputs.sha }}', fetch-depth: 0 }
       - if: needs.test.result == 'success'
         run: |
-          git push origin "$SHA:refs/heads/main"   # refused if main moved meanwhile: the next hour tries again
+          git push origin "$SHA:refs/heads/$BRANCH"   # refused if it moved meanwhile: the next hour tries again
           git push -q origin :refs/heads/update-parts
-          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref main
+          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID"
       - if: needs.test.result != 'success'
         run: |
-          # No free runner is not a failed test: forget the attempt, so the next hour tries again.
-          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.conclusion=="failure")|.name')
-          [ -n "$failed" ] || git push -q origin :refs/heads/update-parts
-          echo "main stays as it is. Failed: ${failed:-nothing, but not every test could run}"
+          # No free runner is not a failed test: forget the attempt, so the next hour tries again. If only the Mac's
+          # is missing, hand the update to the owner's Mac instead (ETA's packaging/mac-updates.sh).
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.name|startswith("test / "))|"\(.conclusion) \(.name)"')
+          failed=$(echo "$jobs" | grep '^failure ' || true)
+          if [ -z "$failed" ]; then
+            [ ! -e tests/mac.sh ] || [ -z "$jobs" ] || echo "$jobs" | grep -v '^[a-z]* test / macOS' | grep -qv '^success ' \
+              || { git push -q -f origin "$SHA:refs/heads/update-parts-mac"; echo "Only the Mac test is missing: waiting for the owner's Mac."; waiting=1; }
+            git push -q origin :refs/heads/update-parts
+            [ -z "${waiting:-}" ] || exit 0   # nothing failed
+          fi
+          echo "$BRANCH stays as it is. Failed: ${failed:-nothing, but not every test could run}"
           exit 1
