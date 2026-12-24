@@ -115,10 +115,10 @@ const CYCLES: [(u32, &str); 7] = [
 ];
 
 /// Ready-made pairs (`d`): buffer and send cycle in us (the same in EtaPanel.swift and windows/player.c). Any other pair is the
-/// user's own, set with `b` and `c`. Zee: the buffer of the ZeeFlow player (github.com/Comzee/ZeeFlow) with our longest sends.
+/// user's own, set with `b` and `c`. Smooth, as in ODE: the fewest packets and interrupts; it has the buffer of the ZeeFlow player (github.com/Comzee/ZeeFlow) with our longest sends.
 const DEFAULTS: [(&str, u32, u32, &str); 2] = [
     ("ETA", 20_000, 500, "live: what ETA is tested with"),
-    ("Zee", 300_000, 4_000, "for weak networks, 0.3 s behind"),
+    ("Smooth", 300_000, 4_000, "fewest packets, 0.3 s behind"),
 ];
 
 /// Frames in that time at 44.1 and 48 kHz, to the nearest one: "882 / 960".
@@ -1198,7 +1198,7 @@ fn draw_default_pick(f: &mut Frame, app: &App, sel: usize) {
     for (i, (name, buffer, cycle, note)) in DEFAULTS.iter().enumerate() {
         let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {name}  {:>3} ms buffer, {:>3} ms sends  ", if i == sel { "▶" } else { "·" }, if cur == Some(i) { "●" } else { "○" }, ms(*buffer), ms(*cycle)), base),
+            Span::styled(format!("{} {} {name:<6}  {:>3} ms buffer, {:>3} ms sends  ", if i == sel { "▶" } else { "·" }, if cur == Some(i) { "●" } else { "○" }, ms(*buffer), ms(*cycle)), base),
             Span::styled(*note, if i == sel { base } else { grey }),
         ]));
     }
