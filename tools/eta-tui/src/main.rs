@@ -1014,6 +1014,7 @@ fn notice(v: &Value) -> Option<(String, Color, Color)> {
     let s = |k| get(v, &[k]).and_then(Value::as_str).filter(|s| !s.is_empty());
     s("last_error").map(|e| (e.into(), Color::White, Color::Red))
         .or_else(|| s("switched_from").map(|old| (format!("switched to {}: {old} is gone", txt(v, &["receiver"])), Color::Black, Color::Yellow)))
+        .or_else(|| s("notice").map(|t| (t.into(), Color::Black, Color::Yellow)))
 }
 
 fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
@@ -1346,7 +1347,7 @@ fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {
                 lines.push(Line::from(vec![
                     Span::styled(format!("{} ", if sel { "▶" } else { "·" }), base),   // not a space: the popup trims leading whitespace
                     Span::styled(format!("{:<24.24} {:<22.22} {:<20.20} ", if name.is_empty() { "(unknown)".into() } else { name }, sget(it, "detail"), sget(it, "id")), base),
-                    Span::styled(format!("{status:<10}"), if sel { base } else { Style::default().fg(color) }),
+                    Span::styled(format!("{status:<13}"), if sel { base } else { Style::default().fg(color) }),
                     Span::styled(format!("{ago:>8}"), if sel { base } else { gray }),
                 ]));
             }
@@ -1600,6 +1601,7 @@ mod tests {
         assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "last_error": null, "switched_from": null })), None);
         assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "switched_from": "Beta-OS" })).unwrap(), "switched to Lyte-OS: Beta-OS is gone");
         assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "last_error": "busy", "switched_from": "Beta-OS" })).unwrap(), "busy");
+        assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "notice": "Using ETA's default settings: 20 ms, 0.5 ms" })).unwrap(), "Using ETA's default settings: 20 ms, 0.5 ms");
     }
 
     #[test]
