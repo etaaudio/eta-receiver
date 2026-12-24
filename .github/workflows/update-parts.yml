@@ -45,6 +45,12 @@ jobs:
             git add "$p"
           done
           [ -n "$msg" ] || { echo "Every part is up to date."; exit 0; }
+          # One release number for all ETA projects (ETA's docs/RELEASES.md): it comes up with eta-protocol's VERSION.
+          # A higher last digit of this project's own stays. ETA, where a release starts, sets its own by hand.
+          if [ -e VERSION ] && [ "${GITHUB_REPOSITORY#*/}" != ETA ]; then
+            all=$(find . -path '*/eta-protocol/VERSION' | head -n 1 | xargs cat | cut -d. -f1,2) own=$(cut -d. -f1,2 VERSION)
+            [ "$(printf '%s\n' "$all" "$own" | sort -V | tail -n 1)" = "$own" ] || { echo "$all.0" > VERSION; git add VERSION; msg="${msg}Next release: $all.0"; }
+          fi
           # ETA links to two parts that must carry the same protocol: until both have it, wait.
           [ ! -e packaging/check-parts.sh ] || sh packaging/check-parts.sh || { echo "The parts are not in step yet."; exit 0; }
           # An update that failed stays on update-parts, one that waits for the owner's Mac on update-parts-mac:
