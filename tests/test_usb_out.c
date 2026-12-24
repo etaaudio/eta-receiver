@@ -305,6 +305,20 @@ static void whole_dac(void)
     unplugged = false;
     assert(taken());
     usb_sink.close(0);
+    /* plugged in, but not ours to open yet: asked again twice before ALSA gets it (root may open anything) */
+    if (geteuid()) {
+        eta_caps c;
+        assert(!chmod("usb/001/003", 0));
+        usb_sink.caps(&c); assert(!c.n && !u.direct);
+        assert(!chmod("usb/001/003", 0600));
+        assert(taken() && !u.denied);
+        usb_sink.close(0);
+        assert(!chmod("usb/001/003", 0));
+        usb_sink.caps(&c); assert(!c.n);
+        usb_sink.caps(&c); assert(!c.n);
+        usb_sink.caps(&c); assert(c.n == alsa_has.n && !u.direct && !u.denied);
+        assert(!chmod("usb/001/003", 0600));
+    }
     free(heard);
     unlink("asound/E2"); unlink("asound/card0/usbbus"); unlink("asound/card0/id"); unlink("usb/001/003");
     rmdir("asound/card0"); rmdir("asound"); rmdir("usb/001"); rmdir("usb"); rmdir(dir);
