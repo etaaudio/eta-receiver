@@ -1167,10 +1167,12 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             send_status(&s);
             h.next_status = now + 100 * MS;
         }
-        if (h.caps.n && usb_lost()) {
+        bool unplugged = alsa_lost();
+        if (h.caps.n && (usb_lost() || unplugged)) {
             fprintf(stderr, "eta-rx: the DAC stopped\n");
             if (h.paired) dac_lost();
             else h.caps.n = 0;
+            if (unplugged) release_dacs();
         }
         if (!h.caps.n && now >= h.next_dac_try) {   /* no DAC (absent or busy): retry every second (SPEC 12.3) */
             h.next_dac_try = now + 1000 * MS;
