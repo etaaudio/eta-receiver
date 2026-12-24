@@ -48,14 +48,14 @@ ETA_SYS=$S sh linux/eta-tune "$T/pi4.conf" > "$T/out" 2>&1
 ok "fixed DAC interrupt seen on the poll cpu" "WARNING: irq 38 (DAC E2, 0000:01:00.0) can't be moved and has run on cpu 3"
 
 mkdir -p "$S/sys/class/net/eth0"
-printf '#!/bin/sh\necho "$1 $(($# - 1))" >> %s/own\n' "$T" > "$T/own.sh"; chmod +x "$T/own.sh"
+printf '#!/bin/sh\necho "$*" >> %s/own\n' "$T" > "$T/own.sh"; chmod +x "$T/own.sh"
 { cat "$T/pi4.conf"; echo 'net_collect = on'; } > "$T/collect.conf"
 ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/collect.conf" > "$T/out" 2>&1
-is "net_collect: user eta may set the waiting" "$T/own" "eta 2"
+is "net_collect: user eta may set the waiting" "$T/own" "eta $S/sys/class/net/eth0/napi_defer_hard_irqs $S/sys/class/net/eth0/gro_flush_timeout"
 echo 1 > "$S/sys/class/net/eth0/napi_defer_hard_irqs"; rm "$T/own"
 ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/pi4.conf" > "$T/out" 2>&1
 is "net_collect off: no waiting" "$S/sys/class/net/eth0/napi_defer_hard_irqs" 0
-is "net_collect off: root's again" "$T/own" "root 2"
+is "net_collect off: root's again" "$T/own" "root $S/sys/class/net/eth0/napi_defer_hard_irqs $S/sys/class/net/eth0/gro_flush_timeout"
 sed 's/net_collect = on/net_collect = later/' "$T/collect.conf" > "$T/later.conf"; rm "$T/own"
 ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/later.conf" > "$T/out" 2>&1
 if [ ! -e "$T/own" ] && [ -e "$S/run/eta-rx/net_wait" ]; then echo "ok: net_collect later: not yet, and put back at the next start"
