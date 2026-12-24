@@ -141,6 +141,22 @@ else
     log "ethtool not installed; skipping coalescing and EEE (apt install ethtool)"
 fi
 
+# 7b. net_collect: eta-rx (user eta) may make the adapter's interrupts wait, once it knows it can collect the packets
+#     itself. What the last run set is undone first.
+NET=$S/sys/class/net/$IF
+wait_off() { echo 0 > "$NET/napi_defer_hard_irqs" && echo 0 > "$NET/gro_flush_timeout"; }
+if [ -e "$S/run/eta-rx/net_wait" ]; then
+    step "$IF's interrupts don't wait" wait_off
+    step "$IF's waiting is root's again" "${ETA_CHOWN:-chown}" root "$NET/napi_defer_hard_irqs" "$NET/gro_flush_timeout"
+    rm -f "$S/run/eta-rx/net_wait"
+fi
+# "later": whoever knows when does this chown, in this order, to start collecting.
+collect=$(conf net_collect off)
+if [ "$collect" != off ] && [ -d "$S/run/eta-rx" ]; then
+    : > "$S/run/eta-rx/net_wait"
+    [ "$collect" = later ] || step "$IF's waiting for user eta" "${ETA_CHOWN:-chown}" eta "$NET/napi_defer_hard_irqs" "$NET/gro_flush_timeout"
+fi
+
 # 8. Hardware receive timestamps.
 step "hardware timestamps on $IF" /usr/lib/eta/eta-hwstamp "$IF"
 

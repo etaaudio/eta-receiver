@@ -8,7 +8,7 @@ command_args="--foreground"
 command_user="eta:audio"
 supervisor=supervise-daemon
 respawn_delay=5
-capabilities="^cap_net_raw,^cap_sys_nice,^cap_ipc_lock"   # OpenRC 0.45+
+capabilities="^cap_net_raw,^cap_sys_nice,^cap_ipc_lock,^cap_net_admin"   # OpenRC 0.45+
 rc_ulimit="-l unlimited"
 
 depend() {
