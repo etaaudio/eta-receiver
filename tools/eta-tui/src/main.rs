@@ -345,6 +345,11 @@ impl App {
     }
 
     /// The cycle setting; `cycle_us` is the stream's, which an older receiver may have refused.
+    /// SPEC 11.5: does the sender move to another receiver by itself? None: a sender without the setting, or a receiver.
+    fn auto_switch(&self) -> Option<bool> {
+        self.status.as_ref().ok()?.get("auto_switch")?.as_bool()
+    }
+
     fn cycle_setting(&self) -> u32 {
         self.status.as_ref().ok().and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32
     }
@@ -521,7 +526,7 @@ impl App {
             }
             return false;
         }
-        let is_sender = self.sender();
+        let (is_sender, auto) = (self.sender(), self.auto_switch());
         if let Some(p) = &mut self.pairing {
             if let Some(id) = p.confirm.take() {
                 if yes {
@@ -541,6 +546,10 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(items.len().saturating_sub(1)),
                 KeyCode::Char('u') => self.unpair_confirm = true,
+                KeyCode::Char('m') if auto.is_some() => {
+                    let to = if auto == Some(true) { "off" } else { "on" };
+                    self.run(&format!("autoswitch {to}"), &format!("moving to another receiver by itself: {to}"));
+                }
                 KeyCode::Enter => {
                     if let Some(it) = items.get(p.sel) {
                         let id = sget(it, "id");
@@ -1354,6 +1363,9 @@ fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {
         }
     }
     lines.push(Line::from(""));
+    if let Some(on) = app.auto_switch() {
+        lines.push(Line::from(format!("Move to another receiver by itself when yours is gone: {}   (m to change)", if on { "on" } else { "off" })));
+    }
     if let Some(id) = &p.unpair_one {
         lines.push(Line::from(Span::styled(format!("Unpair {id}? The other paired senders stay. (y/n)"), Style::default().fg(Color::Yellow))));
     } else if p.confirm.is_some() {
@@ -1676,6 +1688,24 @@ mod tests {
                 let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
                 assert!(s.contains("Esc close") && s.contains(DEFAULTS[i].3), "defaults, {i}");
             }
+        }
+    }
+
+    #[test]
+    fn auto_switch_shows_when_the_sender_has_it() {
+        let mut app = blank();
+        app.pairing = Some(Pairing { peers: Ok(serde_json::json!({})), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        for (status, line) in [
+            (serde_json::json!({ "role": "sender", "auto_switch": true }), Some("is gone: on ")),
+            (serde_json::json!({ "role": "sender", "auto_switch": false }), Some("is gone: off ")),
+            (serde_json::json!({ "role": "sender" }), None),
+        ] {
+            app.status = Ok(status);
+            t.draw(|f| draw_pairing(f, &app, app.pairing.as_ref().unwrap())).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            assert_eq!((s.contains("by itself"), s.contains("m to change")), (line.is_some(), line.is_some()));
+            assert!(s.contains(line.unwrap_or("Esc close")));
         }
     }
 
