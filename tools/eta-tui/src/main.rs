@@ -75,27 +75,26 @@ struct Picker {
 }
 
 /// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4, 1.12): a row per preset, in us.
-/// The sizes named in samples count them at 44.1 or 48 kHz; 2 and 4 times the rate plays 2 and 4 times as many in the
-/// same time. From 10 ms up a level is whole ms and each named size is a whole number of sends at every cycle in CYCLES.
+/// From 10 ms up a level is whole ms; 12, 24, 48 and 96 are a whole number of sends at every cycle in CYCLES.
 /// All are listed; one the receiver (`buffer_min_ms`) or the cycle can't do says why, and Enter doesn't take it.
 const BUFFERS: [(u32, &str); 22] = [
     (350, "may click: fastest, with 0.125 ms sends"),
     (400, "may click: with 0.125 ms sends"),
     (500, "may click"),
-    (750, "32 samples, may click"),
+    (750, "may click"),
     (1_000, "may click"),
-    (1_500, "64 samples, may click"),
+    (1_500, "may click"),
     (2_000, "may click"),
-    (3_000, "128 samples, may click"),
-    (6_000, "256 samples, may click"),
+    (3_000, "may click"),
+    (6_000, "may click"),
     (10_000, "low latency: needs busy mode on a PREEMPT_RT kernel"),
-    (12_000, "512 samples"),
+    (12_000, ""),
     (20_000, "very low: real-time kernel recommended"),
-    (24_000, "1,024 samples"),
+    (24_000, ""),
     (30_000, "low: wired, a quiet receiver"),
-    (48_000, "2,048 samples"),
+    (48_000, ""),
     (50_000, "default: a direct cable"),
-    (96_000, "4,096 samples"),
+    (96_000, ""),
     (100_000, "a busy wired network"),
     (150_000, ""),
     (200_000, "Wi-Fi"),
@@ -114,12 +113,17 @@ const CYCLES: [(u32, &str); 7] = [
     (4000, "250 cycles/s: Wi-Fi, fewest packets"),
 ];
 
-/// Frames in that time at 44.1 and 48 kHz, to the nearest one: "882 / 960".
-fn samples(us: u32) -> String {
-    let n = |rate: u64| (u64::from(us) * rate + 500_000) / 1_000_000;
-    format!("{} / {}", n(44_100), n(48_000))
+/// Ready-made pairs (`d`): buffer and send cycle in us (the same in EtaPanel.swift and windows/player.c). Any other pair is the
+/// user's own, set with `b` and `c`. Smooth, as in ODE: the fewest packets and interrupts.
+const DEFAULTS: [(&str, u32, u32, &str); 2] = [
+    ("ETA", 20_000, 500, "live: what ETA is tested with"),
+    ("Smooth", 300_000, 4_000, "fewest packets, 0.3 s behind"),
+];
+
+/// Frames in that time, to the nearest one: "882 samples", or nothing without a rate.
+fn samples(us: u32, rate: Option<u32>) -> String {
+    rate.map_or(String::new(), |r| format!("{} samples", (u64::from(us) * u64::from(r) + 500_000) / 1_000_000))
 }
-const SAMPLES_NOTE: &str = "Samples at 44.1 / 48 kHz. Twice as many at 88.2 / 96, four times at 176.4 / 192.";
 
 /// The next buffer up or down that is a whole number of send cycles, from the smallest the receiver can do to 500 ms.
 fn buffer_step(us: u32, cycle_us: u32, min_us: u32, up: bool) -> u32 {
@@ -199,7 +203,7 @@ impl PlayTrack {
 }
 
 /// The buffer as a row of sends, with its samples below, in the colour of how it plays.
-fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'static>> {
+fn buffer_view(us: u32, cycle_us: u32, min_us: u32, rate: Option<u32>, level: u8) -> Vec<Line<'static>> {
     const W: u32 = 64;   // with its label, inside an 80-column terminal
     let (cycle, grey) = (cycle_us.max(1), Style::default().fg(Color::DarkGray));
     let block = cycle * block_sends(us, cycle);
@@ -211,10 +215,10 @@ fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'stat
         let gap = c + 1 < W && at(c) != at(c + 1);
         bar.push(Span::styled(if gap { " " } else { "█" }, Style::default().fg(color)));
     }
-    let scale = |name: &str, rate: u64| {
-        let mut s = format!("{name:<6} 0");
+    let scale = |rate: u32| {
+        let mut s = format!("{:<6} 0", format!("{}k", f64::from(rate) / 1000.0));
         for q in 1..=4u64 {
-            let n = ((u64::from(us) * rate * q + 2_000_000) / 4_000_000).to_string();
+            let n = ((u64::from(us) * u64::from(rate) * q + 2_000_000) / 4_000_000).to_string();
             let end = 7 + (W as usize) * q as usize / 4;
             s += &format!("{n:>w$}", w = end - s.len());
         }
@@ -222,16 +226,14 @@ fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'stat
     };
     let n = block / cycle;
     let what = if n == 1 { "one send".to_string() } else { format!("{n} sends") };
-    vec![
-        Line::from(Span::styled(format!("{} ms buffer, {} ms send cycle. Each block is {what}: {} samples.", ms(us), ms(cycle), samples(block)), grey)),
-        Line::from(bar),
-        scale("44.1 k", 44_100),
-        scale("48 k", 48_000),
-        match warn {
-            None => Line::from(Span::styled(format!("✓ Even: {} sends fit.", us / cycle), Style::default().fg(Color::Green))),
-            Some((w, no)) => Line::from(Span::styled(format!("⚠ {w}"), Style::default().fg(if no { Color::Red } else { Color::Yellow }))),
-        },
-    ]
+    let holds = if rate.is_some() { samples(block, rate) } else { format!("{} ms", ms(block)) };
+    let mut lines = vec![Line::from(Span::styled(format!("{} ms buffer, {} ms send cycle. Each block is {what}: {holds}.", ms(us), ms(cycle)), grey)), Line::from(bar)];
+    lines.extend(rate.map(scale));
+    lines.push(match warn {
+        None => Line::from(Span::styled(format!("✓ Even: {} sends fit.", us / cycle), Style::default().fg(Color::Green))),
+        Some((w, no)) => Line::from(Span::styled(format!("⚠ {w}"), Style::default().fg(if no { Color::Red } else { Color::Yellow }))),
+    });
+    lines
 }
 
 /// "1.5", "20"
@@ -275,6 +277,8 @@ struct App {
     outputs: Option<Outputs>,
     buffer_pick: Option<u32>,   // receiver: the buffer level picker's selection, in us
     cycle_pick: Option<usize>,    // sender: the send cycle picker's selected row
+    default_pick: Option<usize>,  // sender: the selected row of DEFAULTS
+    want_cycle: Option<(u32, u32, Instant)>, // the cycle to set once the receiver holds this buffer: before, a long one is refused
     pairing: Option<Pairing>,
     group_pick: Option<group::Pick>,   // sender: the group picker (g)
     unpair_confirm: bool,
@@ -294,6 +298,14 @@ impl App {
     fn buffer_us(&self) -> (u32, u32) {
         let get = |k: &str, d: f64| (self.status.as_ref().ok().and_then(|v| num(v, &[k])).unwrap_or(d) * 1000.0).round() as u32;
         (get("buffer_ms", 50.0), get("buffer_min_ms", 10.0))
+    }
+
+    /// The rate sizes are counted at: what plays, or what the sender is set to while nothing does. None for a DSD file (its
+    /// bits aren't samples of that kind) and when it isn't known.
+    fn rate(&self) -> Option<u32> {
+        let v = self.status.as_ref().ok()?;
+        if num(v, &["player", "dsd_rate"]).unwrap_or(0.0) > 0.0 || txt(v, &["stream", "format"]).starts_with("DSD") { return None; }
+        num(v, &["rate"]).or(num(v, &["stream", "rate"])).map(|r| r as u32).filter(|r| *r > 0)
     }
 
     /// The levels on offer, and the one picked.
@@ -319,6 +331,7 @@ impl App {
             let count = ["gaps", "underruns"].iter().filter_map(|k| num(v, &[c, k])).sum();
             self.track.update(key, playing, count, self.started.elapsed().as_secs_f64());
         }
+        self.finish_default();
         let l = match &self.status {
             Ok(v) if self.sender() => num(v, &["level_ms"]).unwrap_or(0.0),
             Ok(v) => num(v, &["stream", "buffered_ms"]).unwrap_or(0.0),
@@ -327,6 +340,40 @@ impl App {
         push(&mut self.level, (l * 10.0).max(0.0) as u64);
         if self.pairing.as_ref().is_some_and(|p| p.last.elapsed() >= Duration::from_secs(1)) {
             self.refresh_peers();
+        }
+    }
+
+    /// The cycle setting; `cycle_us` is the stream's, which an older receiver may have refused.
+    fn cycle_setting(&self) -> u32 {
+        self.status.as_ref().ok().and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32
+    }
+
+    fn current_default(&self) -> Option<usize> {
+        DEFAULTS.iter().position(|d| (d.1, d.2) == (self.buffer_us().0, self.cycle_setting()))
+    }
+
+    fn set_default(&mut self, i: usize) {
+        let (name, buffer, cycle, _) = DEFAULTS[i];
+        self.want_cycle = Some((buffer, cycle, Instant::now()));
+        self.msg = Some((format!("{name}: {} ms buffer, {} ms sends (a playing stream restarts)", ms(buffer), ms(cycle)), false));
+        if self.buffer_us().0 != buffer {
+            if let Err(e) = command(&self.socket, &format!("rx buffer {}", ms(buffer))) {
+                (self.want_cycle, self.msg) = (None, Some((format!("{name}: {e}"), true)));
+            }
+        }
+        self.poll();
+    }
+
+    fn finish_default(&mut self) {
+        let Some((buffer, cycle, since)) = self.want_cycle else { return };
+        if self.buffer_us().0 == buffer {
+            self.want_cycle = None;
+            if self.cycle_setting() != cycle {
+                if let Err(e) = command(&self.socket, &format!("cycle {cycle}")) { self.msg = Some((format!("cycle {cycle}: {e}"), true)); }
+            }
+        } else if since.elapsed() > Duration::from_secs(5) {
+            self.want_cycle = None;
+            self.msg = Some((format!("The receiver didn't take the {} ms buffer; nothing else was changed.", ms(buffer)), true));
         }
     }
 
@@ -525,6 +572,19 @@ impl App {
             }
             return false;
         }
+        if let Some(sel) = self.default_pick {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.default_pick = None,
+                KeyCode::Up | KeyCode::Char('k') => self.default_pick = Some(sel.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => self.default_pick = Some((sel + 1).min(DEFAULTS.len() - 1)),
+                KeyCode::Enter => {
+                    self.default_pick = None;
+                    self.set_default(sel);
+                }
+                _ => {}
+            }
+            return false;
+        }
         if let Some(sel) = self.cycle_pick {
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.cycle_pick = None,
@@ -532,7 +592,7 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => self.cycle_pick = Some((sel + 1).min(CYCLES.len() - 1)),
                 KeyCode::Enter => {
                     let us = CYCLES[sel].0;
-                    self.cycle_pick = None;
+                    (self.cycle_pick, self.want_cycle) = (None, None);
                     self.run(&format!("cycle {us}"), &format!("send cycle {us} us (a playing stream restarts)"));
                 }
                 _ => {}
@@ -549,7 +609,7 @@ impl App {
                 KeyCode::Enter if matches!(fit_warning(sel, self.cycle_us(), self.buffer_us().1), Some((_, true))) => {}   // the picture says why
                 KeyCode::Enter => {
                     let ms = ms(sel);
-                    self.buffer_pick = None;
+                    (self.buffer_pick, self.want_cycle) = (None, None);
                     let cmd = if self.sender() { format!("rx buffer {ms}") } else { format!("buffer {ms}") };   // the Mac asks the receiver
                     self.run(&cmd, &format!("buffer {ms} ms (the stream restarts at the new level)"));
                 }
@@ -633,9 +693,10 @@ impl App {
                 self.browser = Some(files::Browser::open(dir));
             }
             KeyCode::Char('c') if self.sender() => {
-                let cur = self.status.as_ref().ok().and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32;
+                let cur = self.cycle_setting();
                 self.cycle_pick = Some(CYCLES.iter().position(|c| c.0 >= cur).unwrap_or(1));
             }
+            KeyCode::Char('d') if self.sender() => self.default_pick = Some(self.current_default().unwrap_or(0)),
             KeyCode::Char('o') => self.open_outputs(),   // the receiver's DAC: here, or from the Mac over SET
             KeyCode::Char('b') => {
                 self.buffer_pick = Some(self.buffer_us().0);
@@ -813,6 +874,9 @@ fn draw(f: &mut Frame, app: &App) {
     }
     if let Some(sel) = app.buffer_pick {
         draw_buffer_pick(f, app, sel);
+    }
+    if let Some(sel) = app.default_pick {
+        draw_default_pick(f, app, sel);
     }
     if let Some(sel) = app.cycle_pick {
         draw_cycle_pick(f, app, sel);
@@ -1029,9 +1093,9 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     }
 
     let keys = match (pl.is_some(), group::supported(v)) {
-        (true, _) => "q quit  space pause  < > tracks  ← → seek  x stop  f files  b buffer  o DAC  c cycle  s sender",
-        (false, true) => "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  g group  u unpair  s sender",
-        (false, false) => "q quit  f play files  b buffer  o receiver DAC  c cycle  i path  p pairing  u unpair  s sender",
+        (true, _) => "q quit  space pause  < > tracks  ← → seek  x stop  f files  d defaults  b buffer  o DAC  c cycle  s sender",
+        (false, true) => "q quit  f play files  d defaults  b buffer  o DAC  c cycle  i path  p pairing  g group  u unpair  s sender",
+        (false, false) => "q quit  f play files  d defaults  b buffer  o DAC  c cycle  i path  p pairing  u unpair  s sender",
     };
     footer(f, foot, app, keys);
 }
@@ -1131,6 +1195,27 @@ fn draw_picker(f: &mut Frame, p: &Picker) {
     popup(f, 84, h, "Output path", lines);
 }
 
+fn draw_default_pick(f: &mut Frame, app: &App, sel: usize) {
+    let (cur, grey) = (app.current_default(), Style::default().fg(Color::DarkGray));
+    let mut lines = Vec::new();
+    for (i, (name, buffer, cycle, note)) in DEFAULTS.iter().enumerate() {
+        let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {} {name:<6}  {:>3} ms buffer, {:>3} ms sends  ", if i == sel { "▶" } else { "·" }, if cur == Some(i) { "●" } else { "○" }, ms(*buffer), ms(*cycle)), base),
+            Span::styled(*note, if i == sel { base } else { grey }),
+        ]));
+    }
+    let own = format!("  {} Your own: {} ms buffer, {} ms sends", if cur.is_none() { "●" } else { "○" }, ms(app.buffer_us().0), ms(app.cycle_setting()));
+    lines.push(Line::from(Span::styled(if cur.is_none() { own } else { "  ○ Your own: set it with b and c".into() }, grey)));
+    lines.push(Line::from(""));
+    let (_, buffer, cycle, _) = DEFAULTS[sel];
+    lines.extend(buffer_view(buffer, cycle, app.buffer_us().1, app.rate(), app.track.level(buffer, cycle)));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", grey)));
+    let h = lines.len() as u16 + 2;
+    popup(f, 92, h, "Defaults", lines);
+}
+
 fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
     let v = app.status.as_ref().ok();
     let cur = v.and_then(|v| num(v, &["cycle_setting_us"])).unwrap_or(500.0) as u32;
@@ -1139,18 +1224,17 @@ fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
     for (i, (us, note)) in CYCLES.iter().enumerate() {
         let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>5} us  {:>9}  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us, samples(*us)), base),
+            Span::styled(format!("{} {} {:>5} us  {:>12}  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us, samples(*us, app.rate())), base),
             Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
     lines.push(Line::from(""));
     let (buf, min) = app.buffer_us();
-    lines.extend(buffer_view(buf, CYCLES[sel].0, min, app.track.level(buf, CYCLES[sel].0)));
+    lines.extend(buffer_view(buf, CYCLES[sel].0, min, app.rate(), app.track.level(buf, CYCLES[sel].0)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         match ppc { Some(p) => format!("Now: {p:.0} packet(s) per cycle. Older receivers take only 500 us; ETA falls back."), None => "Older receivers take only 500 us; ETA falls back to it.".into() },
         Style::default().fg(Color::DarkGray))));
-    lines.push(Line::from(Span::styled(SAMPLES_NOTE, Style::default().fg(Color::DarkGray))));
     lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", Style::default().fg(Color::DarkGray))));
     let h = lines.len() as u16 + 2;
     popup(f, 92, h, "Send cycle", lines);
@@ -1170,13 +1254,13 @@ fn draw_buffer_pick(f: &mut Frame, app: &App, sel: u32) {
         let even = fits(us, cycle);
         let sends = if even { format!("{} sends", us / cycle) } else { "⚠ uneven".into() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>4} ms  {:>13}  ", if on { "▶" } else { "·" }, if us == cur { "●" } else { "○" }, ms(us), samples(us)), base),
+            Span::styled(format!("{} {} {:>4} ms  {:>14}  ", if on { "▶" } else { "·" }, if us == cur { "●" } else { "○" }, ms(us), samples(us, app.rate())), base),
             Span::styled(format!("{sends:>10}  "), if on || even { base } else { Style::default().fg(Color::Yellow) }),
             Span::styled(note.to_string(), if on { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
     lines.push(Line::from(""));
-    lines.extend(buffer_view(sel, cycle, min, app.track.level(sel, cycle)));
+    lines.extend(buffer_view(sel, cycle, min, app.rate(), app.track.level(sel, cycle)));
     let grey = |t: String| Line::from(Span::styled(t, Style::default().fg(Color::DarkGray)));
     lines.push(Line::from(""));
     lines.push(grey(format!("Bigger rides out stalls; smaller is quicker. Down to {} ms here{}", ms(min), if min < 10_000 { "; under 10, use a cable." } else { "." })));
@@ -1420,6 +1504,8 @@ fn main() -> std::io::Result<()> {
         outputs: None,
         buffer_pick: None,
         cycle_pick: None,
+        default_pick: None,
+        want_cycle: None,
         pairing: None,
         group_pick: None,
         unpair_confirm: false,
@@ -1501,14 +1587,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sample_sizes_fit_both_families() {
-        assert_eq!(samples(20_000), "882 / 960");
-        assert_eq!(samples(250), "11 / 12");
-        for (us, note) in BUFFERS {
-            let Some(want) = note.split_once(" samples").map(|n| n.0.replace(',', "").parse::<u64>().unwrap()) else { continue };
-            let have = u64::from(us) * 44_100 / 1_000_000;
-            assert!(have >= want && have * 9 / 10 < want, "{us} us for {want}");
-            assert!(CYCLES.iter().all(|c| fits(us, c.0) || us < 10_000 && c.0 > 250), "{us} us isn't a whole number of every cycle");
+    fn samples_follow_the_rate() {
+        let mut app = blank();
+        assert_eq!(app.rate(), None);
+        let mut at = |status: Value| { app.status = Ok(status); samples(20_000, app.rate()) };
+        assert_eq!(at(serde_json::json!({ "rate": 44100, "player": null })), "882 samples");
+        assert_eq!(at(serde_json::json!({ "rate": 192000, "player": { "rate": 192000, "dsd_rate": 0 } })), "3840 samples");
+        assert_eq!(at(serde_json::json!({ "rate": 176400, "player": { "dsd_rate": 2822400, "dop": true } })), "");
+        assert_eq!(at(serde_json::json!({ "rate": 0 })), "");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": { "format": "S32_LE", "rate": 96000 } })), "1920 samples");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": { "format": "DSD_U32_BE", "rate": 88200 } })), "");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": null })), "");
+        assert_eq!((samples(250, Some(44_100)), samples(500_000, Some(768_000))), ("11 samples".into(), "384000 samples".into()));
+        assert!(BUFFERS.iter().all(|b| !b.1.contains("samples")), "a fixed count is wrong at other rates");
+    }
+
+    #[test]
+    fn sizes_fit_the_cycles() {
+        for us in [12_000, 24_000, 48_000, 96_000] {
+            assert!(BUFFERS.iter().any(|b| b.0 == us) && CYCLES.iter().all(|c| fits(us, c.0)), "{us} us isn't a whole number of every cycle");
         }
         let step = |us, cycle, up| buffer_step(us, cycle, 10_000, up);
         assert_eq!((step(20_000, 3000, true), step(20_000, 3000, false), step(20_000, 250, true)), (21_000, 18_000, 21_000));
@@ -1522,8 +1619,9 @@ mod tests {
         assert!(fit_warning(350, 125, 10_000).unwrap().0.contains("smallest buffer is 10 ms"));
         assert!(fit_warning(350, 250, 350).unwrap().1 && !fit_warning(350, 125, 350).unwrap().1 && fit_warning(375, 125, 350).is_none());
         for us in [500, 1500, 20_000, 96_000, 500_000] {
-            for (c, _) in CYCLES {
-                let v = buffer_view(us, c, 500, 1);
+            for ((c, _), rate) in CYCLES.iter().copied().flat_map(|c| [None, Some(44_100), Some(768_000)].map(|r| (c, r))) {
+                let v = buffer_view(us, c, 500, rate, 1);
+                assert_eq!(v.len(), if rate.is_some() { 4 } else { 3 });
                 assert!(v.iter().all(|l| l.width() <= 94), "{us} at {c}");
                 let want = if us >= 2 * c { Color::Yellow } else { Color::Red };
                 assert!(v[1].spans.iter().skip(1).all(|s| s.style.fg == Some(want)), "one colour for every block: {us} at {c}");
@@ -1533,16 +1631,20 @@ mod tests {
         assert!(BUFFERS.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
+    fn blank() -> App {
+        App {
+            socket: String::new(), status: Err(String::new()), track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
+            cycle_pick: None, default_pick: None, want_cycle: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
+        }
+    }
+
     /// The verdict and the keys stay on an 80 x 24 terminal, whatever size and cycle.
     #[test]
     fn pickers_fit_80_columns() {
-        let mut app = App {
-            socket: String::new(), status: Err(String::new()), track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
-            cycle_pick: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
-        };
+        let mut app = blank();
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         for (i, (cycle, _)) in CYCLES.iter().enumerate() {
-            app.status = Ok(serde_json::json!({ "role": "sender", "cycle_us": cycle, "cycle_setting_us": cycle, "buffer_ms": 20, "buffer_min_ms": 1, "packets_per_cycle": 2 }));
+            app.status = Ok(serde_json::json!({ "role": "sender", "cycle_us": cycle, "cycle_setting_us": cycle, "buffer_ms": 20, "buffer_min_ms": 1, "packets_per_cycle": 2, "rate": 768000 }));
             let mut check = |app: &App, buffer: Option<u32>| {
                 t.draw(|f| if let Some(us) = buffer { draw_buffer_pick(f, app, us) } else { draw_cycle_pick(f, app, i) }).unwrap();
                 let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
@@ -1551,7 +1653,49 @@ mod tests {
             };
             check(&app, None);
             for (us, _) in BUFFERS { check(&app, Some(us)); }
+            for i in 0..DEFAULTS.len() {
+                t.draw(|f| draw_default_pick(f, &app, i)).unwrap();
+                let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+                assert!(s.contains("Esc close") && s.contains(DEFAULTS[i].3), "defaults, {i}");
+            }
         }
+    }
+
+    /// A sender as strict as eta-send and etad: it refuses a cycle over half the buffer, and the receiver answers a buffer later.
+    #[test]
+    fn a_default_sets_both() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("eta-tui-test-{}.sock", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut buffer, mut cycle, mut next) = (0.35, 125.0, None);
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let line = line.trim();
+                let mut ok = true;
+                if let Some(b) = line.strip_prefix("rx buffer ") { next = Some((b.parse::<f64>().unwrap(), 3)); }
+                else if let Some(c) = line.strip_prefix("cycle ") { let c: f64 = c.parse().unwrap(); ok = 2.0 * c <= buffer * 1000.0; if ok { cycle = c; } }
+                else if let Some((b, n)) = next { if n == 0 { (buffer, next) = (b, None); } else { next = Some((b, n - 1)); } }
+                writeln!(s, "{}", serde_json::json!({ "ok": ok, "error": "refused", "role": "sender", "buffer_ms": buffer, "buffer_min_ms": 0.35, "cycle_us": cycle, "cycle_setting_us": cycle })).unwrap();
+            }
+        });
+        let mut app = blank();
+        app.socket = path.to_string_lossy().into();
+        app.poll();
+        assert_eq!(app.current_default(), None);
+        for (i, d) in DEFAULTS.iter().enumerate().chain(DEFAULTS.iter().enumerate()) {
+            app.set_default(i);
+            for _ in 0..6 { app.poll(); }
+            assert_eq!((app.current_default(), app.want_cycle.is_none()), (Some(i), true), "{}", d.0);
+            assert!(!app.msg.as_ref().unwrap().1, "{:?}", app.msg);
+        }
+        app.want_cycle = Some((50_000, 500, Instant::now() - Duration::from_secs(6)));   // the receiver never took it
+        app.poll();
+        assert!(app.want_cycle.is_none() && app.msg.as_ref().unwrap().1 && app.current_default() == Some(1));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

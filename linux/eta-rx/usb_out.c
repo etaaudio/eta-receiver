@@ -50,6 +50,7 @@ static struct {
     eta_caps caps;
     uint8_t *mem;
     char said[160];              /* the last reason logged */
+    int denied;                  /* tries in a row that we weren't allowed to open it */
     /* handshake */
     _Atomic bool live;
     _Atomic int busy;
@@ -165,6 +166,8 @@ static const char *take(const eta_caps *alsa)
     static uint8_t b[16384];
     static char why[160];
     char path[64], dev[64];
+    int denied = u.denied;
+    u.denied = 0;   /* any other answer ends the row */
     if (!rx.busy) return "it needs busy mode: ALSA plays";   /* asleep it would wake for every transfer, and late */
     if (rx.ndev != 1) return "several DACs in use: they play through ALSA";
     snprintf(dev, sizeof dev, "%s", rx.dev[0]);
@@ -173,6 +176,7 @@ static const char *take(const eta_caps *alsa)
     u.refused[0] = 0;
     if (!usb) return "not a USB DAC: it plays through ALSA";
     if ((u.fd = open(path, O_RDWR | O_CLOEXEC)) < 0) {
+        if (errno == EACCES) u.denied = denied + 1;
         snprintf(why, sizeof why, "can't open %s (%s): ALSA plays", path, strerror(errno));
         return why;
     }
@@ -309,6 +313,8 @@ static void caps(eta_caps *c)
     alsa_sink.caps(c);   /* names the DAC too */
     if (!c->n) return;
     const char *why = take(c);
+    if (why && u.denied && u.denied < 3) { c->n = 0; return; }   /* just plugged in: udev may still have to hand it over. The helper asks again in a second */
+    u.denied = 0;
     if (why) { say(why); return; }
     *c = u.caps;
     say("in use: the DAC is ETA's alone");

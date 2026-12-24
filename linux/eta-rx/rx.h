@@ -156,6 +156,7 @@ double sim_played(int d, uint64_t *raw_ns, uint64_t *written);
  * replugging ("hw:CARD=E2,DEV=0"), unlike card numbers. */
 typedef struct { char id[48]; char name[80]; int card; } rx_output;
 int alsa_outputs(rx_output *out, int max);
+bool alsa_lost(void);          /* the leader DAC was unplugged while ALSA played it: close it, look for it again (dac_lost) */
 bool usb_held(rx_output *o);   /* usb_out.c: ETA drives the DAC itself; o (may be NULL): which */
 bool usb_lost(void);           /* the DAC ETA holds takes no more sound: let go of it (dac_lost) */
 uint32_t usb_bad(void);        /* packets the USB controller or DAC reported as failed */
