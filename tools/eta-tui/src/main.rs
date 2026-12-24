@@ -118,7 +118,7 @@ const CYCLES: [(u32, &str); 7] = [
 /// user's own, set with `b` and `c`. Zee: the buffer of the ZeeFlow player (github.com/Comzee/ZeeFlow) with our longest sends.
 const DEFAULTS: [(&str, u32, u32, &str); 2] = [
     ("ETA", 20_000, 500, "live: what ETA is tested with"),
-    ("Zee", 300_000, 4_000, "calm, but a third of a second behind"),
+    ("Zee", 300_000, 4_000, "for weak networks, 0.3 s behind"),
 ];
 
 /// Frames in that time at 44.1 and 48 kHz, to the nearest one: "882 / 960".
