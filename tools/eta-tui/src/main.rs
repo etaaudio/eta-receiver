@@ -75,27 +75,26 @@ struct Picker {
 }
 
 /// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4, 1.12): a row per preset, in us.
-/// The sizes named in samples count them at 44.1 or 48 kHz; 2 and 4 times the rate plays 2 and 4 times as many in the
-/// same time. From 10 ms up a level is whole ms and each named size is a whole number of sends at every cycle in CYCLES.
+/// From 10 ms up a level is whole ms; 12, 24, 48 and 96 are a whole number of sends at every cycle in CYCLES.
 /// All are listed; one the receiver (`buffer_min_ms`) or the cycle can't do says why, and Enter doesn't take it.
 const BUFFERS: [(u32, &str); 22] = [
     (350, "may click: fastest, with 0.125 ms sends"),
     (400, "may click: with 0.125 ms sends"),
     (500, "may click"),
-    (750, "32 samples, may click"),
+    (750, "may click"),
     (1_000, "may click"),
-    (1_500, "64 samples, may click"),
+    (1_500, "may click"),
     (2_000, "may click"),
-    (3_000, "128 samples, may click"),
-    (6_000, "256 samples, may click"),
+    (3_000, "may click"),
+    (6_000, "may click"),
     (10_000, "low latency: needs busy mode on a PREEMPT_RT kernel"),
-    (12_000, "512 samples"),
+    (12_000, ""),
     (20_000, "very low: real-time kernel recommended"),
-    (24_000, "1,024 samples"),
+    (24_000, ""),
     (30_000, "low: wired, a quiet receiver"),
-    (48_000, "2,048 samples"),
+    (48_000, ""),
     (50_000, "default: a direct cable"),
-    (96_000, "4,096 samples"),
+    (96_000, ""),
     (100_000, "a busy wired network"),
     (150_000, ""),
     (200_000, "Wi-Fi"),
@@ -115,18 +114,16 @@ const CYCLES: [(u32, &str); 7] = [
 ];
 
 /// Ready-made pairs (`d`): buffer and send cycle in us (the same in EtaPanel.swift and windows/player.c). Any other pair is the
-/// user's own, set with `b` and `c`. Smooth, as in ODE: the fewest packets and interrupts; it has the buffer of the ZeeFlow player (github.com/Comzee/ZeeFlow) with our longest sends.
+/// user's own, set with `b` and `c`. Smooth, as in ODE: the fewest packets and interrupts.
 const DEFAULTS: [(&str, u32, u32, &str); 2] = [
     ("ETA", 20_000, 500, "live: what ETA is tested with"),
     ("Smooth", 300_000, 4_000, "fewest packets, 0.3 s behind"),
 ];
 
-/// Frames in that time at 44.1 and 48 kHz, to the nearest one: "882 / 960".
-fn samples(us: u32) -> String {
-    let n = |rate: u64| (u64::from(us) * rate + 500_000) / 1_000_000;
-    format!("{} / {}", n(44_100), n(48_000))
+/// Frames in that time, to the nearest one: "882 samples", or nothing without a rate.
+fn samples(us: u32, rate: Option<u32>) -> String {
+    rate.map_or(String::new(), |r| format!("{} samples", (u64::from(us) * u64::from(r) + 500_000) / 1_000_000))
 }
-const SAMPLES_NOTE: &str = "Samples at 44.1 / 48 kHz. Twice as many at 88.2 / 96, four times at 176.4 / 192.";
 
 /// The next buffer up or down that is a whole number of send cycles, from the smallest the receiver can do to 500 ms.
 fn buffer_step(us: u32, cycle_us: u32, min_us: u32, up: bool) -> u32 {
@@ -206,7 +203,7 @@ impl PlayTrack {
 }
 
 /// The buffer as a row of sends, with its samples below, in the colour of how it plays.
-fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'static>> {
+fn buffer_view(us: u32, cycle_us: u32, min_us: u32, rate: Option<u32>, level: u8) -> Vec<Line<'static>> {
     const W: u32 = 64;   // with its label, inside an 80-column terminal
     let (cycle, grey) = (cycle_us.max(1), Style::default().fg(Color::DarkGray));
     let block = cycle * block_sends(us, cycle);
@@ -218,10 +215,10 @@ fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'stat
         let gap = c + 1 < W && at(c) != at(c + 1);
         bar.push(Span::styled(if gap { " " } else { "█" }, Style::default().fg(color)));
     }
-    let scale = |name: &str, rate: u64| {
-        let mut s = format!("{name:<6} 0");
+    let scale = |rate: u32| {
+        let mut s = format!("{:<6} 0", format!("{}k", f64::from(rate) / 1000.0));
         for q in 1..=4u64 {
-            let n = ((u64::from(us) * rate * q + 2_000_000) / 4_000_000).to_string();
+            let n = ((u64::from(us) * u64::from(rate) * q + 2_000_000) / 4_000_000).to_string();
             let end = 7 + (W as usize) * q as usize / 4;
             s += &format!("{n:>w$}", w = end - s.len());
         }
@@ -229,16 +226,14 @@ fn buffer_view(us: u32, cycle_us: u32, min_us: u32, level: u8) -> Vec<Line<'stat
     };
     let n = block / cycle;
     let what = if n == 1 { "one send".to_string() } else { format!("{n} sends") };
-    vec![
-        Line::from(Span::styled(format!("{} ms buffer, {} ms send cycle. Each block is {what}: {} samples.", ms(us), ms(cycle), samples(block)), grey)),
-        Line::from(bar),
-        scale("44.1 k", 44_100),
-        scale("48 k", 48_000),
-        match warn {
-            None => Line::from(Span::styled(format!("✓ Even: {} sends fit.", us / cycle), Style::default().fg(Color::Green))),
-            Some((w, no)) => Line::from(Span::styled(format!("⚠ {w}"), Style::default().fg(if no { Color::Red } else { Color::Yellow }))),
-        },
-    ]
+    let holds = if rate.is_some() { samples(block, rate) } else { format!("{} ms", ms(block)) };
+    let mut lines = vec![Line::from(Span::styled(format!("{} ms buffer, {} ms send cycle. Each block is {what}: {holds}.", ms(us), ms(cycle)), grey)), Line::from(bar)];
+    lines.extend(rate.map(scale));
+    lines.push(match warn {
+        None => Line::from(Span::styled(format!("✓ Even: {} sends fit.", us / cycle), Style::default().fg(Color::Green))),
+        Some((w, no)) => Line::from(Span::styled(format!("⚠ {w}"), Style::default().fg(if no { Color::Red } else { Color::Yellow }))),
+    });
+    lines
 }
 
 /// "1.5", "20"
@@ -303,6 +298,14 @@ impl App {
     fn buffer_us(&self) -> (u32, u32) {
         let get = |k: &str, d: f64| (self.status.as_ref().ok().and_then(|v| num(v, &[k])).unwrap_or(d) * 1000.0).round() as u32;
         (get("buffer_ms", 50.0), get("buffer_min_ms", 10.0))
+    }
+
+    /// The rate sizes are counted at: what plays, or what the sender is set to while nothing does. None for a DSD file (its
+    /// bits aren't samples of that kind) and when it isn't known.
+    fn rate(&self) -> Option<u32> {
+        let v = self.status.as_ref().ok()?;
+        if num(v, &["player", "dsd_rate"]).unwrap_or(0.0) > 0.0 || txt(v, &["stream", "format"]).starts_with("DSD") { return None; }
+        num(v, &["rate"]).or(num(v, &["stream", "rate"])).map(|r| r as u32).filter(|r| *r > 0)
     }
 
     /// The levels on offer, and the one picked.
@@ -1206,7 +1209,7 @@ fn draw_default_pick(f: &mut Frame, app: &App, sel: usize) {
     lines.push(Line::from(Span::styled(if cur.is_none() { own } else { "  ○ Your own: set it with b and c".into() }, grey)));
     lines.push(Line::from(""));
     let (_, buffer, cycle, _) = DEFAULTS[sel];
-    lines.extend(buffer_view(buffer, cycle, app.buffer_us().1, app.track.level(buffer, cycle)));
+    lines.extend(buffer_view(buffer, cycle, app.buffer_us().1, app.rate(), app.track.level(buffer, cycle)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", grey)));
     let h = lines.len() as u16 + 2;
@@ -1221,18 +1224,17 @@ fn draw_cycle_pick(f: &mut Frame, app: &App, sel: usize) {
     for (i, (us, note)) in CYCLES.iter().enumerate() {
         let base = if i == sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>5} us  {:>9}  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us, samples(*us)), base),
+            Span::styled(format!("{} {} {:>5} us  {:>12}  ", if i == sel { "▶" } else { "·" }, if *us == cur { "●" } else { "○" }, us, samples(*us, app.rate())), base),
             Span::styled(note.to_string(), if i == sel { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
     lines.push(Line::from(""));
     let (buf, min) = app.buffer_us();
-    lines.extend(buffer_view(buf, CYCLES[sel].0, min, app.track.level(buf, CYCLES[sel].0)));
+    lines.extend(buffer_view(buf, CYCLES[sel].0, min, app.rate(), app.track.level(buf, CYCLES[sel].0)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         match ppc { Some(p) => format!("Now: {p:.0} packet(s) per cycle. Older receivers take only 500 us; ETA falls back."), None => "Older receivers take only 500 us; ETA falls back to it.".into() },
         Style::default().fg(Color::DarkGray))));
-    lines.push(Line::from(Span::styled(SAMPLES_NOTE, Style::default().fg(Color::DarkGray))));
     lines.push(Line::from(Span::styled("↑↓ move   Enter set (a playing stream restarts)   Esc close", Style::default().fg(Color::DarkGray))));
     let h = lines.len() as u16 + 2;
     popup(f, 92, h, "Send cycle", lines);
@@ -1252,13 +1254,13 @@ fn draw_buffer_pick(f: &mut Frame, app: &App, sel: u32) {
         let even = fits(us, cycle);
         let sends = if even { format!("{} sends", us / cycle) } else { "⚠ uneven".into() };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} {:>4} ms  {:>13}  ", if on { "▶" } else { "·" }, if us == cur { "●" } else { "○" }, ms(us), samples(us)), base),
+            Span::styled(format!("{} {} {:>4} ms  {:>14}  ", if on { "▶" } else { "·" }, if us == cur { "●" } else { "○" }, ms(us), samples(us, app.rate())), base),
             Span::styled(format!("{sends:>10}  "), if on || even { base } else { Style::default().fg(Color::Yellow) }),
             Span::styled(note.to_string(), if on { base } else { Style::default().fg(Color::DarkGray) }),
         ]));
     }
     lines.push(Line::from(""));
-    lines.extend(buffer_view(sel, cycle, min, app.track.level(sel, cycle)));
+    lines.extend(buffer_view(sel, cycle, min, app.rate(), app.track.level(sel, cycle)));
     let grey = |t: String| Line::from(Span::styled(t, Style::default().fg(Color::DarkGray)));
     lines.push(Line::from(""));
     lines.push(grey(format!("Bigger rides out stalls; smaller is quicker. Down to {} ms here{}", ms(min), if min < 10_000 { "; under 10, use a cable." } else { "." })));
@@ -1585,14 +1587,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sample_sizes_fit_both_families() {
-        assert_eq!(samples(20_000), "882 / 960");
-        assert_eq!(samples(250), "11 / 12");
-        for (us, note) in BUFFERS {
-            let Some(want) = note.split_once(" samples").map(|n| n.0.replace(',', "").parse::<u64>().unwrap()) else { continue };
-            let have = u64::from(us) * 44_100 / 1_000_000;
-            assert!(have >= want && have * 9 / 10 < want, "{us} us for {want}");
-            assert!(CYCLES.iter().all(|c| fits(us, c.0) || us < 10_000 && c.0 > 250), "{us} us isn't a whole number of every cycle");
+    fn samples_follow_the_rate() {
+        let mut app = blank();
+        assert_eq!(app.rate(), None);
+        let mut at = |status: Value| { app.status = Ok(status); samples(20_000, app.rate()) };
+        assert_eq!(at(serde_json::json!({ "rate": 44100, "player": null })), "882 samples");
+        assert_eq!(at(serde_json::json!({ "rate": 192000, "player": { "rate": 192000, "dsd_rate": 0 } })), "3840 samples");
+        assert_eq!(at(serde_json::json!({ "rate": 176400, "player": { "dsd_rate": 2822400, "dop": true } })), "");
+        assert_eq!(at(serde_json::json!({ "rate": 0 })), "");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": { "format": "S32_LE", "rate": 96000 } })), "1920 samples");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": { "format": "DSD_U32_BE", "rate": 88200 } })), "");
+        assert_eq!(at(serde_json::json!({ "role": "receiver", "stream": null })), "");
+        assert_eq!((samples(250, Some(44_100)), samples(500_000, Some(768_000))), ("11 samples".into(), "384000 samples".into()));
+        assert!(BUFFERS.iter().all(|b| !b.1.contains("samples")), "a fixed count is wrong at other rates");
+    }
+
+    #[test]
+    fn sizes_fit_the_cycles() {
+        for us in [12_000, 24_000, 48_000, 96_000] {
+            assert!(BUFFERS.iter().any(|b| b.0 == us) && CYCLES.iter().all(|c| fits(us, c.0)), "{us} us isn't a whole number of every cycle");
         }
         let step = |us, cycle, up| buffer_step(us, cycle, 10_000, up);
         assert_eq!((step(20_000, 3000, true), step(20_000, 3000, false), step(20_000, 250, true)), (21_000, 18_000, 21_000));
@@ -1606,8 +1619,9 @@ mod tests {
         assert!(fit_warning(350, 125, 10_000).unwrap().0.contains("smallest buffer is 10 ms"));
         assert!(fit_warning(350, 250, 350).unwrap().1 && !fit_warning(350, 125, 350).unwrap().1 && fit_warning(375, 125, 350).is_none());
         for us in [500, 1500, 20_000, 96_000, 500_000] {
-            for (c, _) in CYCLES {
-                let v = buffer_view(us, c, 500, 1);
+            for ((c, _), rate) in CYCLES.iter().copied().flat_map(|c| [None, Some(44_100), Some(768_000)].map(|r| (c, r))) {
+                let v = buffer_view(us, c, 500, rate, 1);
+                assert_eq!(v.len(), if rate.is_some() { 4 } else { 3 });
                 assert!(v.iter().all(|l| l.width() <= 94), "{us} at {c}");
                 let want = if us >= 2 * c { Color::Yellow } else { Color::Red };
                 assert!(v[1].spans.iter().skip(1).all(|s| s.style.fg == Some(want)), "one colour for every block: {us} at {c}");
@@ -1630,7 +1644,7 @@ mod tests {
         let mut app = blank();
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         for (i, (cycle, _)) in CYCLES.iter().enumerate() {
-            app.status = Ok(serde_json::json!({ "role": "sender", "cycle_us": cycle, "cycle_setting_us": cycle, "buffer_ms": 20, "buffer_min_ms": 1, "packets_per_cycle": 2 }));
+            app.status = Ok(serde_json::json!({ "role": "sender", "cycle_us": cycle, "cycle_setting_us": cycle, "buffer_ms": 20, "buffer_min_ms": 1, "packets_per_cycle": 2, "rate": 768000 }));
             let mut check = |app: &App, buffer: Option<u32>| {
                 t.draw(|f| if let Some(us) = buffer { draw_buffer_pick(f, app, us) } else { draw_cycle_pick(f, app, i) }).unwrap();
                 let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
