@@ -8,7 +8,7 @@ ETA's receiver: it takes bit-perfect audio from an ETA sender over Ethernet and 
 - `linux/eta-setup`, `eta-tune`, `eta-hwstamp`: choosing the port and DAC, and real-time settings
 - `tools/eta-tui/`: the status view in a terminal. It shows senders too, over their status sockets; it has no sender code
 
-**Uses:** [eta-protocol](https://github.com/etaaudio/eta-protocol), in the folder of that name. No sender code. [A workflow](.github/workflows/update-parts.yml) takes newer versions once they pass the tests here.
+**Uses:** [eta-protocol](https://github.com/etaaudio/eta-protocol), and [eta-usb](https://github.com/etaaudio/eta-usb), what a USB DAC is and how to talk to it; in the folders of those names. No sender code. [A workflow](.github/workflows/update-parts.yml) takes newer versions once they pass the tests here.
 **Used by:** [ETA](https://github.com/etaaudio/ETA) and [ODE](https://github.com/etaaudio/open-design-endpoint-gentoo).
 
 ```sh

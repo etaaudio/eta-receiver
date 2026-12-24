@@ -3,11 +3,12 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 WERROR  ?= -Werror   # distribution builds: make WERROR= (newer compilers add warnings)
 COMMON  := ../eta-protocol/common
+USB     := ../eta-usb
 # ETA's own flags stay apart from CFLAGS, so `make CFLAGS=...` (Gentoo, distro builds) only adds optimisation flags
-ETA_FLAGS := -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I$(COMMON)
+ETA_FLAGS := -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I$(COMMON) -I$(USB)
 
 RX_SRC := $(wildcard eta-rx/*.c) \
-          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c $(COMMON)/eta_sync.c
+          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c $(COMMON)/eta_sync.c $(USB)/usb_dac.c
 
 # DNS-SD (SPEC 2.6): libdns_sd.so.1 (Avahi's compat layer) is loaded at run time, so it is no build dependency.
 RX_LIBS := -ldl
@@ -17,7 +18,7 @@ all: eta-rx/eta-rx eta-hwstamp
 eta-hwstamp: eta-hwstamp.c
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $< -o $@
 
-eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h)
+eta-rx/eta-rx: $(RX_SRC) eta-rx/rx.h $(wildcard $(COMMON)/*.h) $(USB)/usb_dac.h
 	$(CC) $(CFLAGS) $(ETA_FLAGS) $(RX_CFLAGS) $(RX_SRC) -o $@ -lasound -lpthread $(RX_LIBS)
 
 test:

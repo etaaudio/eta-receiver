@@ -70,14 +70,21 @@ fi
 
 # 2c. usb_direct: a DAC that eta-rx drove itself when it crashed has no driver now, whatever the
 #     setting says today: give it back to snd-usb-audio, so it can be found by its card. Then, with
-#     the setting on, eta-rx (user eta) may open the USB device of the DAC it plays to.
+#     the setting on, eta-rx (user eta) may open the USB device of the DAC it plays to, and of any
+#     USB DAC plugged in later: that is a new device, which udev has to hand over.
 for i in "$S"/sys/bus/usb/devices/*:*; do
     [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 01 ] || continue
     [ ! -e "$i/driver" ] || continue
     echo "${i##*/}" > "$S/sys/bus/usb/drivers_probe" 2>/dev/null
     [ -e "$i/driver" ] && log "ok: ${i##*/} back to its driver"
 done
+rule=$S/run/udev/rules.d/70-eta-usb-dac.rules
 if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
+    if [ -d "$S/run/udev" ]; then
+        mkdir -p "${rule%/*}"
+        echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:0101??:*", OWNER="eta"' > "$rule"
+        step "USB DACs plugged in later for user eta" "${ETA_UDEVADM:-udevadm}" control --reload
+    fi
     dac=$(cat "$S$(conf state_dir /var/lib/eta-rx)/output" 2>/dev/null)   # chosen in eta-tui or a sender: wins
     dac=${dac:-$(conf alsa_device hw:0)}
     card=$(echo "$dac" | sed -n 's/^hw:\(CARD=\)\{0,1\}\([^, ]*\).*/\2/p')
@@ -86,6 +93,9 @@ if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
         [ "${c##*/card}" = "$card" ] || [ "$(cat "$c/id" 2>/dev/null)" = "$card" ] || continue
         step "USB device $(cat "$c/usbbus") for user eta" "${ETA_CHOWN:-chown}" eta "$S/dev/bus/usb/$(cat "$c/usbbus")"
     done
+elif [ -e "$rule" ]; then
+    rm -f "$rule"
+    step "no USB DACs for user eta" "${ETA_UDEVADM:-udevadm}" control --reload
 fi
 
 # 3-4. The network card's and the DAC's interrupts on irq_cpu, irqbalance stopped so they stay

@@ -91,7 +91,7 @@ usb() {   # usb <config lines>
     printf 'interface = eth0\n%b' "$1" > "$T/usb.conf"
     : > "$T/chown"; : > "$T/probed"
     cat <> "$S/sys/bus/usb/drivers_probe" > "$T/probed" & r=$!
-    ETA_CHOWN=$T/chown.sh ETA_SYS=$S sh linux/eta-tune "$T/usb.conf" > "$T/out" 2>&1
+    ETA_CHOWN=$T/chown.sh ETA_UDEVADM=true ETA_SYS=$S sh linux/eta-tune "$T/usb.conf" > "$T/out" 2>&1
     sleep 0.3; kill $r; wait $r 2>/dev/null
 }
 usb 'usb_direct = off\n'
@@ -105,4 +105,11 @@ is "by card number" "$T/chown" "eta $S/dev/bus/usb/001/004"
 mkdir -p "$S/var/lib/eta-rx"; printf 'hw:CARD=Max,DEV=0' > "$S/var/lib/eta-rx/output"
 usb 'usb_direct = on\nhog = on\nalsa_device = hw:CARD=E2,DEV=0\n'
 is "the DAC chosen in eta-tui" "$T/chown" "eta $S/dev/bus/usb/001/004"
+R=$S/run/udev/rules.d/70-eta-usb-dac.rules
+if [ -e "$R" ]; then echo "FAILED: a udev rule without udev"; fail=1; fi
+mkdir -p "$S/run/udev"
+usb 'usb_direct = on\nhog = on\n'
+if grep -q 'OWNER="eta"' "$R"; then echo "ok: a DAC plugged in later too"; else echo "FAILED: no udev rule"; fail=1; fi
+usb 'usb_direct = off\nhog = on\n'
+if [ -e "$R" ]; then echo "FAILED: the rule stays with the setting off"; fail=1; else echo "ok: setting off: the rule goes"; fi
 exit $fail
