@@ -1009,8 +1009,15 @@ fn sender_verdict(v: &Value) -> (String, Color) {
     }
 }
 
+/// The line under the header, if any: the last problem, else a switch to another receiver (SPEC 11.5).
+fn notice(v: &Value) -> Option<(String, Color, Color)> {
+    let s = |k| get(v, &[k]).and_then(Value::as_str).filter(|s| !s.is_empty());
+    s("last_error").map(|e| (e.into(), Color::White, Color::Red))
+        .or_else(|| s("switched_from").map(|old| (format!("switched to {}: {old} is gone", txt(v, &["receiver"])), Color::Black, Color::Yellow)))
+}
+
 fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
-    let err = get(v, &["last_error"]).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let err = notice(v);
     let members = group::members(v);
     let [head, errl, mid, gauge, grp, spark, foot] = Layout::vertical([
         Constraint::Length(1),
@@ -1026,9 +1033,9 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
 
     let mode = txt(v, &["interface_mode"]);
     header(f, head, if cfg!(target_os = "macos") { "etad" } else { "eta-send" }, &txt(v, &["state"]), format!("  on {} ({})", txt(v, &["interface"]), if mode == "auto" { "automatic".into() } else { mode }));
-    if let Some(e) = err {
+    if let Some((e, fg, bg)) = err {
         f.render_widget(
-            Paragraph::new(Span::styled(format!(" ⚠ {e}"), Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD))),
+            Paragraph::new(Span::styled(format!(" ⚠ {e}"), Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD))),
             errl,
         );
     }
@@ -1586,6 +1593,14 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_told_after_problems() {
+        let at = |status: Value| notice(&status).map(|n| n.0);
+        assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "last_error": null, "switched_from": null })), None);
+        assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "switched_from": "Beta-OS" })).unwrap(), "switched to Lyte-OS: Beta-OS is gone");
+        assert_eq!(at(serde_json::json!({ "receiver": "Lyte-OS", "last_error": "busy", "switched_from": "Beta-OS" })).unwrap(), "busy");
+    }
 
     #[test]
     fn samples_follow_the_rate() {
