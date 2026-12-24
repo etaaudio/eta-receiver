@@ -354,6 +354,7 @@ static void publish(int64_t delay)
 void *poll_main(void *arg)
 {
     (void)arg;
+    net_drop_admin();
     uint64_t next = rx_mono();
     int64_t delay = 0;
     while (!atomic_load_explicit(&rx.quit, memory_order_relaxed)) {
