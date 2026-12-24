@@ -58,7 +58,8 @@ is "net_collect off: no waiting" "$S/sys/class/net/eth0/napi_defer_hard_irqs" 0
 is "net_collect off: root's again" "$T/own" "root 2"
 sed 's/net_collect = on/net_collect = later/' "$T/collect.conf" > "$T/later.conf"; rm "$T/own"
 ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/later.conf" > "$T/out" 2>&1
-[ ! -e "$T/own" ] && [ -e "$S/run/eta-rx/net_wait" ] && echo "ok: net_collect later: not yet, and put back at the next start" || { echo "FAILED: net_collect later"; fail=1; }
+if [ ! -e "$T/own" ] && [ -e "$S/run/eta-rx/net_wait" ]; then echo "ok: net_collect later: not yet, and put back at the next start"
+else echo "FAILED: net_collect later"; fail=1; fi
 
 # A PC: MSI network card, a USB DAC named by card number on a controller with one legacy interrupt.
 S=$T/pc
