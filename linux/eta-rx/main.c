@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_USB, K_PAIRALL, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_USB, K_PAIRALL, K_COLLECT, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -40,6 +40,7 @@ static eta_conf_kv conf[K_N] = {
     [K_PAIRALL] = { "pair_all", "", "on" },   /* revision 1.12: every sender that says HELLO pairs, not only the first */
     [K_HOG] = { "hog", "", "off" },   /* on: keep the DAC open between streams, so no other player can take it */
     [K_USB] = { "usb_direct", "", "off" },   /* experimental, with hog: drive a USB DAC without ALSA (usb_out.c) */
+    [K_COLLECT] = { "net_collect", "", "off" },   /* busy mode: the polling thread empties the network adapter itself (net.c) */
     [K_QUIET] = { "dac_quiet_start", "", "on" },   /* revision 1.10: follower DACs start on 100 ms of silence */   /* the DAC's name for senders, e.g. the DAC behind an S/PDIF output */
 };
 
@@ -196,6 +197,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "eta-rx: usb_direct must be on or off\n");
         return 2;
     }
+    net_collect_later = !strcmp(conf[K_COLLECT].value, "later");
+    bool collects = net_collect_later || !strcmp(conf[K_COLLECT].value, "on");
+    if (!collects && strcmp(conf[K_COLLECT].value, "off")) {
+        fprintf(stderr, "eta-rx: net_collect must be on, off or later\n");
+        return 2;
+    }
     bool usb_direct = !strcmp(conf[K_USB].value, "on");
     if (usb_direct && !rx.hog) fprintf(stderr, "eta-rx: usb_direct needs hog = on (the DAC is ETA's alone then); playing through ALSA\n");
     long dl = strtol(conf[K_DACLAT].value, NULL, 10);
@@ -280,9 +287,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "eta-rx: polling thread: %s%s\n", strerror(r), r == EPERM ? " (needs CAP_SYS_NICE)" : "");
         return 1;
     }
+    pthread_t collect;
+    if (collects && !(collects = rx.busy && rx.net.udp_fd >= 0 && !pthread_create(&collect, NULL, net_collect_main, (void *)rx.ifname)))
+        fprintf(stderr, "eta-rx: net_collect needs busy mode and UDP; the network keeps its interrupts\n");
+    net_drop_admin();
     int code = helper_run(conf[K_NAME].value, conf[K_STATE_DIR].value, seconds, sock, &stop);
     atomic_store(&rx.quit, true);
     pthread_join(poll, NULL);
+    if (collects) pthread_join(collect, NULL);
     if (rx.sink == &usb_sink) rx.sink->close(0);   /* the DAC goes back to snd-usb-audio */
     unlink(sock);
     return code;

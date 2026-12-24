@@ -16,8 +16,9 @@ Group=audio
 SupplementaryGroups=eta
 RuntimeDirectory=eta-rx
 StateDirectory=eta-rx
-AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
-CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
+# CAP_NET_ADMIN: for net_collect only; eta-rx drops it before it reads a packet.
+AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
 NoNewPrivileges=yes
 LimitMEMLOCK=infinity
 Restart=always

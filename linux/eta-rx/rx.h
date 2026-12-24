@@ -99,6 +99,9 @@ typedef struct {
 } net_pkt;
 
 int  net_open(net_t *n, const char *ifname);
+extern bool net_collect_later;
+void *net_collect_main(void *ifname);   /* a thread: sets rx.collect once the polling thread collects the packets itself */
+void net_drop_admin(void);
 int  net_next(net_t *n, net_pkt *p);                 /* 1 = packet, 0 = none */
 void net_release(net_t *n, net_pkt *p);
 void net_wait(net_t *n, uint64_t until_ns);          /* sleep mode only */
@@ -230,6 +233,7 @@ extern struct rx {
     eta_histo arrival, write;
     _Atomic bool quit;
     bool busy, verify;
+    _Atomic bool collect;          /* config net_collect, and it works: the polling thread empties the network adapter itself */
     enum rx_mode { MODE_SLEEP, MODE_BUSY, MODE_AUTO } mode;   /* config mode; busy is whether busy mode runs */
     char busy_reason[32];      /* the first failed busy-mode check, or SCHED_FIFO; "" while busy */
     bool dnssd;                /* config dnssd: announce with DNS-SD (SPEC 2.6) */

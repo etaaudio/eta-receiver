@@ -699,7 +699,7 @@ static int build_status(char *o, size_t cap)
     S(rx.busy_reason);
     P(",\"interface\":");
     S(rx.ifname);
-    P(",\"mtu\":%u,\"udp\":%s,\"binding\":", rx.net.mtu, rx.net.udp_fd >= 0 ? "true" : "false");
+    P(",\"mtu\":%u,\"udp\":%s,\"net_collect\":%s,\"binding\":", rx.net.mtu, rx.net.udp_fd >= 0 ? "true" : "false", atomic_load(&rx.collect) ? "true" : "false");
     if (h.paired) P("\"%s\"", h.peer.udp ? "udp" : "raw"); else P("null");
     P(",\"peer\":");
     if (h.paired) {
