@@ -77,7 +77,7 @@ struct Picker {
 /// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4, 1.12): a row per preset, in us.
 /// From 10 ms up a level is whole ms; 12, 24, 48 and 96 are a whole number of sends at every cycle in CYCLES.
 /// All are listed; one the receiver (`buffer_min_ms`) or the cycle can't do says why, and Enter doesn't take it.
-const BUFFERS: [(u32, &str); 22] = [
+const BUFFERS: [(u32, &str); 23] = [
     (350, "may click: fastest, with 0.125 ms sends"),
     (400, "may click: with 0.125 ms sends"),
     (500, "may click"),
@@ -86,6 +86,7 @@ const BUFFERS: [(u32, &str); 22] = [
     (1_500, "may click"),
     (2_000, "may click"),
     (3_000, "may click"),
+    (5_000, "may click"),
     (6_000, "may click"),
     (10_000, "low latency: needs busy mode on a PREEMPT_RT kernel"),
     (12_000, ""),
