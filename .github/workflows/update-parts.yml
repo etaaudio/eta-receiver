@@ -65,6 +65,7 @@ jobs:
   test:
     needs: look
     if: needs.look.outputs.sha
+    permissions: { contents: read, statuses: write }   # ci.yml's Mac job asks for it, though it doesn't run here
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.look.outputs.sha }}
@@ -82,20 +83,21 @@ jobs:
         with: { ref: '${{ needs.look.outputs.sha }}', fetch-depth: 0 }
       - if: needs.test.result == 'success'
         run: |
+          if [ -e tests/mac.sh ]; then   # main moves once the Mac tests passed too: our own Mac's, or mac-backup.yml's
+            git push -q -f origin "$SHA:refs/heads/update-parts-mac"; git push -q origin :refs/heads/update-parts
+            echo "Every test but the Mac's passed: waiting for that."; exit 0
+          fi
           git push origin "$SHA:refs/heads/$BRANCH"   # refused if it moved meanwhile: the next hour tries again
           git push -q origin :refs/heads/update-parts
           [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID"
       - if: needs.test.result != 'success'
         run: |
-          # No free runner is not a failed test: forget the attempt, so the next hour tries again. If only the Mac's
-          # is missing, hand the update to the owner's Mac instead (ETA's packaging/mac-updates.sh).
+          # No free runner is not a failed test: forget the attempt, so the next hour tries again.
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.name|startswith("test / "))|"\(.conclusion) \(.name)"')
           failed=$(echo "$jobs" | grep '^failure ' || true)
           if [ -z "$failed" ]; then
-            [ ! -e tests/mac.sh ] || [ -z "$jobs" ] || echo "$jobs" | grep -v '^[a-z]* test / macOS' | grep -qv '^success ' \
-              || { git push -q -f origin "$SHA:refs/heads/update-parts-mac"; echo "Only the Mac test is missing: waiting for the owner's Mac."; waiting=1; }
             git push -q origin :refs/heads/update-parts
-            [ -z "${waiting:-}" ] || exit 0   # nothing failed
+            exit 0
           fi
-          echo "$BRANCH stays as it is. Failed: ${failed:-nothing, but not every test could run}"
+          echo "$BRANCH stays as it is. Failed: $failed"
           exit 1
