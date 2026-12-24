@@ -137,6 +137,7 @@ void *net_collect_main(void *ifname)
     socklen_t l = sizeof id;
     char path[128];
     snprintf(path, sizeof path, "/sys/class/net/%s/gro_flush_timeout", (char *)ifname);   /* the second of the two to be given */
+    irqs_wait(ifname, false);   /* restarted after a crash, without eta-tune: they may still wait. Not ours yet: nothing to undo */
     if (later) fprintf(stderr, "eta-rx: net_collect: later, once %s is user eta's\n", path);
     while (later && access(path, W_OK)) {
         if (atomic_load(&rx.quit)) return NULL;
