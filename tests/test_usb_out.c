@@ -318,6 +318,12 @@ static void whole_dac(void)
         usb_sink.caps(&c); assert(!c.n);
         usb_sink.caps(&c); assert(c.n == alsa_has.n && !u.direct && !u.denied);
         assert(!chmod("usb/001/003", 0600));
+        /* not allowed once, and by the next try the card is another one, not on USB: ALSA gets it, not "no DAC" for ever */
+        assert(!chmod("usb/001/003", 0));
+        usb_sink.caps(&c); assert(!c.n);
+        assert(!rename("asound/card0/usbbus", "asound/card0/other"));
+        usb_sink.caps(&c); assert(c.n == alsa_has.n && !u.direct);
+        assert(!rename("asound/card0/other", "asound/card0/usbbus") && !chmod("usb/001/003", 0600));
     }
     free(heard);
     unlink("asound/E2"); unlink("asound/card0/usbbus"); unlink("asound/card0/id"); unlink("usb/001/003");

@@ -304,6 +304,8 @@ static const char *take(const eta_caps *alsa)
     static uint8_t b[16384];
     static char why[160];
     char path[64], dev[64];
+    int denied = u.denied;
+    u.denied = 0;   /* any other answer ends the row */
     if (rx.ndev != 1) return "several DACs in use: they play through ALSA";
     snprintf(dev, sizeof dev, "%s", rx.dev[0]);
     bool usb = usb_path(dev, path, sizeof path);   /* names the DAC by its id, as refused does */
@@ -311,7 +313,7 @@ static const char *take(const eta_caps *alsa)
     u.refused[0] = 0;
     if (!usb) return "not a USB DAC: it plays through ALSA";
     if ((u.fd = open(path, O_RDWR | O_CLOEXEC)) < 0) {
-        u.denied = errno == EACCES ? u.denied + 1 : 0;
+        if (errno == EACCES) u.denied = denied + 1;
         snprintf(why, sizeof why, "can't open %s (%s): ALSA plays", path, strerror(errno));
         return why;
     }
