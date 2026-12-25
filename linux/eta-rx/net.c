@@ -5,6 +5,8 @@
 #include "rx.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
 #include <linux/if_packet.h>
 #include <linux/net_tstamp.h>
 #include <net/if.h>
@@ -15,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -89,6 +92,94 @@ fail:
     fprintf(stderr, "eta-rx: warning: no UDP binding on port %d (%s); raw Ethernet only\n", ETA_UDP_PORT, strerror(errno));
     if (fd >= 0) close(fd);
     return -1;
+}
+
+/* After each read the adapter's interrupts wait this long for the next one: far more than the polling thread takes, and
+ * the most that other traffic is delayed if it stops. eta-tune gives user eta these two files. */
+static bool irqs_wait(const char *ifname, bool on)
+{
+    static const char *const f[2][2] = { { "gro_flush_timeout", "2000000" }, { "napi_defer_hard_irqs", "1" } };   /* ns; times */
+    for (int i = 0; i < 2; i++) {
+        char path[128];
+        snprintf(path, sizeof path, "/sys/class/net/%s/%s", ifname, f[i][0]);
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        const char *v = on ? f[i][1] : "0";
+        bool ok = fd >= 0 && write(fd, v, strlen(v)) == (ssize_t)strlen(v);
+        int e = errno;
+        if (fd >= 0) close(fd);
+        errno = e;
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* net_collect: the polling thread empties the network adapter itself, so its interrupts can stay off. Every read of the
+ * UDP socket does it, for the raw ring's packets too: one adapter queue feeds both. Linux tells the socket which queue
+ * with the first UDP packet it gets; a sender on raw Ethernet never sends one, so this asks for one: a DNS-SD question
+ * that Macs, printers and routers answer to the asking port. Only then do the interrupts wait: with a thread that
+ * doesn't collect, waiting makes the sound break up. Linux's Documentation/networking/napi.rst.
+ * A thread of its own: it alone keeps CAP_NET_ADMIN, until it is done.
+ * ponytail: an adapter taken down and up again while this runs may get a new queue number: restart eta-rx then. */
+bool net_collect_later;   /* net_collect = later */
+void *net_collect_main(void *ifname)
+{
+    bool later = net_collect_later;
+#ifndef SO_PREFER_BUSY_POLL
+#define SO_PREFER_BUSY_POLL 69
+#define SO_BUSY_POLL_BUDGET 70
+#endif
+    static const char q[] = "\0\0\0\0\0\1\0\0\0\0\0\0\x09_services\x07_dns-sd\x04_udp\x05local\0\0\x0c\0\1";   /* type PTR, class IN */
+    net_t *n = &rx.net;
+    struct sockaddr_in6 all = { .sin6_family = AF_INET6, .sin6_port = htons(5353), .sin6_scope_id = (uint32_t)n->ifindex };
+    all.sin6_addr.s6_addr[0] = 0xff; all.sin6_addr.s6_addr[1] = 0x02; all.sin6_addr.s6_addr[15] = 0xfb;
+    int on = 1, off = 0, us = 50, budget = 64;
+    unsigned id = 0;
+    socklen_t l = sizeof id;
+    char path[128];
+    snprintf(path, sizeof path, "/sys/class/net/%s/gro_flush_timeout", (char *)ifname);   /* the second of the two to be given */
+    irqs_wait(ifname, false);   /* restarted after a crash, without eta-tune: they may still wait. Not ours yet: nothing to undo */
+    if (later) fprintf(stderr, "eta-rx: net_collect: later, once %s is user eta's\n", path);
+    while (later && access(path, W_OK)) {
+        if (atomic_load(&rx.quit)) return NULL;
+        nanosleep(&(struct timespec){ .tv_nsec = 100000000 }, NULL);
+    }
+    if (setsockopt(n->udp_fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &on, sizeof on) || setsockopt(n->udp_fd, SOL_SOCKET, SO_BUSY_POLL, &us, sizeof us) ||
+        setsockopt(n->udp_fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &budget, sizeof budget)) goto fail;
+    for (unsigned i = 0, next = 0, gap = 10; !atomic_load(&rx.quit); i++) {   /* every 0.1 s; asks after 0, 1, 3, 7... s, then each minute */
+        if (getsockopt(n->udp_fd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &id, &l)) goto fail;
+        if (id) {
+            if (!irqs_wait(ifname, true)) goto fail;
+            atomic_store(&rx.collect, true);
+            fprintf(stderr, "eta-rx: net_collect: the polling thread collects the packets; %s's interrupts wait\n", (char *)ifname);
+            return NULL;
+        }
+        if (i == next) {
+            if (sendto(n->udp_fd, q, sizeof q - 1, MSG_DONTWAIT, (struct sockaddr *)&all, sizeof all) < 0) {}   /* asked again later */
+            next += gap;
+            gap = gap < 300 ? gap * 2 : 600;
+        }
+        nanosleep(&(struct timespec){ .tv_nsec = 100000000 }, NULL);
+    }
+    return NULL;
+fail:
+    fprintf(stderr, "eta-rx: net_collect: %s%s; the network keeps its interrupts\n", strerror(errno),
+            errno == EPERM || errno == EACCES ? " (needs CAP_NET_ADMIN, and eta-tune run first)" : errno == ENOPROTOOPT ? " (this kernel has no busy polling)" : "");
+    irqs_wait(ifname, false);
+    setsockopt(n->udp_fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &off, sizeof off);
+    setsockopt(n->udp_fd, SOL_SOCKET, SO_BUSY_POLL, &off, sizeof off);
+    return NULL;
+}
+
+/* Only net_collect needs CAP_NET_ADMIN. Every thread but that one drops its own: the polling thread before it reads a packet. */
+void net_drop_admin(void)
+{
+    struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+    struct __user_cap_data_struct d[2];
+    if (syscall(SYS_capget, &h, d)) return;
+    d[0].effective &= ~(1u << CAP_NET_ADMIN);
+    d[0].permitted &= ~(1u << CAP_NET_ADMIN);
+    d[0].inheritable &= ~(1u << CAP_NET_ADMIN);
+    if (syscall(SYS_capset, &h, d)) fprintf(stderr, "eta-rx: warning: CAP_NET_ADMIN kept: %s\n", strerror(errno));
 }
 
 static struct tpacket2_hdr *slot(net_t *n) { return (struct tpacket2_hdr *)(n->map + (size_t)n->next * FRAME_SIZE); }

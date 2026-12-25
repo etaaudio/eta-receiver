@@ -47,6 +47,20 @@ sed -i.bak 's/^\( 38: *1532788 *0 *0\) *0 /\1 7 /' "$S/proc/interrupts"
 ETA_SYS=$S sh linux/eta-tune "$T/pi4.conf" > "$T/out" 2>&1
 ok "fixed DAC interrupt seen on the poll cpu" "WARNING: irq 38 (DAC E2, 0000:01:00.0) can't be moved and has run on cpu 3"
 
+mkdir -p "$S/sys/class/net/eth0"
+printf '#!/bin/sh\necho "$*" >> %s/own\n' "$T" > "$T/own.sh"; chmod +x "$T/own.sh"
+{ cat "$T/pi4.conf"; echo 'net_collect = on'; } > "$T/collect.conf"
+ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/collect.conf" > "$T/out" 2>&1
+is "net_collect: user eta may set the waiting" "$T/own" "eta $S/sys/class/net/eth0/napi_defer_hard_irqs $S/sys/class/net/eth0/gro_flush_timeout"
+echo 1 > "$S/sys/class/net/eth0/napi_defer_hard_irqs"; rm "$T/own"
+ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/pi4.conf" > "$T/out" 2>&1
+is "net_collect off: no waiting" "$S/sys/class/net/eth0/napi_defer_hard_irqs" 0
+is "net_collect off: root's again" "$T/own" "root $S/sys/class/net/eth0/napi_defer_hard_irqs $S/sys/class/net/eth0/gro_flush_timeout"
+sed 's/net_collect = on/net_collect = later/' "$T/collect.conf" > "$T/later.conf"; rm "$T/own"
+ETA_CHOWN=$T/own.sh ETA_SYS=$S sh linux/eta-tune "$T/later.conf" > "$T/out" 2>&1
+if [ ! -e "$T/own" ] && [ -e "$S/run/eta-rx/net_wait" ]; then echo "ok: net_collect later: not yet, and put back at the next start"
+else echo "FAILED: net_collect later"; fail=1; fi
+
 # A PC: MSI network card, a USB DAC named by card number on a controller with one legacy interrupt.
 S=$T/pc
 mkdir -p "$S/sys/devices/pci0000:00/0000:02:00.0/msi_irqs/50" "$S/sys/devices/pci0000:00/0000:02:00.0/msi_irqs/51" \
@@ -77,7 +91,7 @@ usb() {   # usb <config lines>
     printf 'interface = eth0\n%b' "$1" > "$T/usb.conf"
     : > "$T/chown"; : > "$T/probed"
     cat <> "$S/sys/bus/usb/drivers_probe" > "$T/probed" & r=$!
-    ETA_CHOWN=$T/chown.sh ETA_SYS=$S sh linux/eta-tune "$T/usb.conf" > "$T/out" 2>&1
+    ETA_CHOWN=$T/chown.sh ETA_UDEVADM=true ETA_SYS=$S sh linux/eta-tune "$T/usb.conf" > "$T/out" 2>&1
     sleep 0.3; kill $r; wait $r 2>/dev/null
 }
 usb 'usb_direct = off\n'
@@ -91,4 +105,11 @@ is "by card number" "$T/chown" "eta $S/dev/bus/usb/001/004"
 mkdir -p "$S/var/lib/eta-rx"; printf 'hw:CARD=Max,DEV=0' > "$S/var/lib/eta-rx/output"
 usb 'usb_direct = on\nhog = on\nalsa_device = hw:CARD=E2,DEV=0\n'
 is "the DAC chosen in eta-tui" "$T/chown" "eta $S/dev/bus/usb/001/004"
+R=$S/run/udev/rules.d/70-eta-usb-dac.rules
+if [ -e "$R" ]; then echo "FAILED: a udev rule without udev"; fail=1; fi
+mkdir -p "$S/run/udev"
+usb 'usb_direct = on\nhog = on\n'
+if grep -q 'OWNER="eta"' "$R"; then echo "ok: a DAC plugged in later too"; else echo "FAILED: no udev rule"; fail=1; fi
+usb 'usb_direct = off\nhog = on\n'
+if [ -e "$R" ]; then echo "FAILED: the rule stays with the setting off"; fail=1; else echo "ok: setting off: the rule goes"; fi
 exit $fail

@@ -49,6 +49,18 @@ is busy when the real-time setup is complete, otherwise sleep, with the reason i
 .BR poll_cpu " (3), " irq_cpu " (2)"
 Core the polling thread owns, and the core network interrupts go to.
 .TP
+.BR net_collect " (off)"
+With busy mode: the polling core collects the network packets itself, so the network adapter hardly interrupts.
+Everything else the machine receives passes through that core too.
+Needs a kernel with busy polling.
+.B later
+starts when root gives user eta the adapter's
+.I napi_defer_hard_irqs
+and then
+.I gro_flush_timeout
+files in
+.IR /sys/class/net/ <name>.
+.TP
 .B fair_server_ns
 Kernel 6.12 and later: fair-server runtime on
 .BR poll_cpu ,
@@ -93,7 +105,8 @@ Off: let go of it 5 seconds after a stream ends.
 .TP
 .BR usb_direct " (off)"
 Experimental, with
-.BR "hog = on" :
+.B hog = on
+and busy mode:
 drive a USB DAC (USB Audio 2) without ALSA: fewer interrupts, and buffers of 10 ms or more.
 A DAC it can't drive plays through ALSA: one that isn't a high speed USB Audio 2 device with
 feedback, one that takes formats only ALSA can send (such as native DSD), or one with more audio or
