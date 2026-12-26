@@ -1,8 +1,8 @@
 /* Design item 22: ALSA output. SPDX-License-Identifier: MIT
  *
  * The helper thread probes, opens and reopens the device; the polling thread
- * only calls avail_update, mmap_begin/commit and start (plus drop/prepare after
- * an underrun). The handle is published through an atomic pointer, and the
+ * only calls avail_update, state, mmap_begin/commit and start (plus drop/prepare
+ * after an underrun). The handle is published through an atomic pointer, and the
  * polling thread marks itself busy while it uses it, so the helper never closes
  * a handle mid-call. Opened non-blocking: nothing here waits. */
 #include "rx.h"
@@ -19,6 +19,7 @@ static struct {
     _Atomic int busy;              /* polling thread is inside a call */
     snd_pcm_uframes_t buffer;
     bool mono;                     /* its timestamps are CLOCK_MONOTONIC */
+    atomic_bool gone;              /* unplugged while it was open */
 } a[RX_MAX_DACS];               /* revision 1.10: one per DAC in use; [0] leads */
 
 static snd_pcm_format_t alsa_fmt(eta_format f)
@@ -82,6 +83,7 @@ static void close_(int d)
     snd_pcm_t *h = atomic_exchange(&a[d].h, NULL);
     while (atomic_load(&a[d].busy)) sched_yield();
     if (h) snd_pcm_close(h);
+    atomic_store(&a[d].gone, false);
 }
 
 static int open_(int d, eta_format f, uint32_t rate)
@@ -138,6 +140,8 @@ static int64_t delay(int d, uint64_t *at)
     snd_pcm_t *h = enter(d);
     if (!h) return 0;
     snd_pcm_sframes_t avail = snd_pcm_avail_update(h);
+    /* Unplugged, avail_update gives its last value for ever; only the state tells (mmap'd too: no system call). */
+    if (snd_pcm_state(h) == SND_PCM_STATE_DISCONNECTED) atomic_store(&a[d].gone, true);
     snd_pcm_uframes_t av;
     snd_htimestamp_t ts;
     /* the queue as of the last hardware pointer update, and when that was (no system call: mmap'd status) */
@@ -176,6 +180,8 @@ static void stop(int d)
     snd_pcm_t *h = enter(d);
     if (h) { snd_pcm_drop(h); snd_pcm_prepare(h); leave(d); }
 }
+
+bool alsa_lost(void) { return atomic_load(&a[0].gone); }
 
 int alsa_outputs(rx_output *o, int max)
 {

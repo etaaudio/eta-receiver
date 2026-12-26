@@ -20,7 +20,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tested:   # the pull request had exactly these files and passed: not tested again
+    if: github.event_name == 'push' && github.ref_name == 'main' && !inputs.ref   # inputs.ref: a newer part, always tested
+    uses: etaaudio/ETA/.github/workflows/tested.yml@main
   linux:
+    needs: tested
+    if: ${{ !cancelled() && needs.tested.outputs.same != 'true' }}
     name: Linux (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -33,6 +38,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev shellcheck
       - run: make -C linux
       - run: sh tests/run.sh
+      - name: songs sent ahead, over a virtual cable
+        run: sudo sh tests/ahead_test.sh
       - run: shellcheck -s sh linux/eta-setup linux/eta-tune tests/tune_test.sh
       - name: eta-setup and eta-tune (fake machines)
         run: sh tests/setup_test.sh && sh tests/tune_test.sh

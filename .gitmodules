@@ -1,3 +1,6 @@
 [submodule "eta-protocol"]
 	path = eta-protocol
 	url = https://github.com/etaaudio/eta-protocol
+[submodule "eta-usb"]
+	path = eta-usb
+	url = https://github.com/etaaudio/eta-usb

@@ -52,6 +52,19 @@ int main(void)
     ring_repeat(&r, 2);                            /* the leader's repeat slip too */
     assert(take(0) == 79 && take(0) == 0);
     assert(ring_put(&r, r.tail + r.cap - 1, (const uint8_t *)"\0\0\0\0\0\0\0\0", 2) == RING_FAR);   /* the follower's slots stay */
+    /* a second lap: a frame that never arrived must not bring back the one from the lap before */
+    ring_reset(&r, ETA_FMT_S16_LE, 48000);
+    static int16_t out[2 * 64];
+    for (uint64_t p = 0; p < r.cap; p += 48) { put(p, 48); ring_take_dac(&r, 0, (uint8_t *)out, 48); }
+    put(r.cap, 10);
+    put(r.cap + 20, 28);
+    uint32_t gaps = r.gaps;
+    ring_take_dac(&r, 0, (uint8_t *)out, 48);      /* sound, a gap and sound in one take */
+    for (uint32_t k = 0; k < 48; k++) assert(out[2 * k] == (k < 10 || k >= 20 ? (int16_t)(r.cap + k) : 0));
+    assert(r.gaps == gaps + 1);
+    ring_repeat(&r, 48);
+    ring_take_dac(&r, 0, (uint8_t *)out, 48);
+    for (uint32_t k = 0; k < 48; k++) assert(out[2 * k] == (k < 10 || k >= 20 ? (int16_t)(r.cap + k) : 0));
     printf("ring: ok\n");
     return 0;
 }
