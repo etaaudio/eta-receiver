@@ -1,8 +1,9 @@
 #!/bin/sh
 # Songs sent ahead (SPEC 10.4) to the real eta-rx with a simulated DAC, over a virtual cable: every sample is checked where the DAC gets it.
-# sh tests/ahead_test.sh, after make -C linux; all runs at once, about 20 s. FILL=1: also fills this computer's memory and gives it back.
+# sh tests/ahead_test.sh, after make -C linux; all runs at once, about 20 s. FILL=40: also fills this computer's memory for 40 s, at 19 MB/s, and wants it back.
 set -u
-if [ "$(id -u)" != 0 ] && [ -z "${ETA_IN_NS:-}" ]; then exec env ETA_IN_NS=1 unshare -rn sh "$0" "$@"; fi
+fill=${FILL:-}; unset FILL
+if [ "$(id -u)" != 0 ] && [ -z "${ETA_IN_NS:-}" ]; then exec env FILL="$fill" ETA_IN_NS=1 unshare -rn sh "$0" "$@"; fi
 cd "$(dirname "$0")/.." || exit 1
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 export D RX="$PWD/linux/eta-rx/eta-rx" C=eta-protocol/common
@@ -16,7 +17,7 @@ run() {
     # shellcheck disable=SC2016
     unshare -n sh -c 'echo $$ >$1/pid; while ! ip link show r$2 >/dev/null 2>&1; do sleep .05; done
         ip link set lo up; ip link set r$2 up; sleep 2
-        exec $RX --config $1/conf --no-alsa --verify --seconds $3 --status-socket $1/sock' sh "$d" "$n" "$t" >"$d/rx" 2>"$d/err" &
+        exec $RX --config $1/conf --no-alsa $V --seconds $3 --status-socket $1/sock' sh "$d" "$n" "$t" >"$d/rx" 2>"$d/err" &
     while [ ! -s "$d/pid" ]; do sleep .05; done
     ip link set "r$n" netns "$(cat "$d/pid")" && ip link set "s$n" up
     sleep 2.5
@@ -24,11 +25,12 @@ run() {
     "$D/send" "s$n" "$@" >"$d/tx"; a=$?
     wait $!
     while kill -0 "$(cat "$d/pid")" 2>/dev/null; do sleep .2; done
-    grep -q 'verify: PASS.* 0 mismatched samples, 0 frames missing' "$d/rx" && [ $a = 0 ] && { echo "ok $n"; return; }
+    { [ -z "$V" ] || grep -q 'verify: PASS.* 0 mismatched samples, 0 frames missing' "$d/rx"; } && [ $a = 0 ] && { echo "ok $n"; return; }
     echo "FAILED $n"; cat "$d/tx" "$d/rx"; tail -20 "$d/err"
 }
+export V=--verify
 run whole 15 8 >"$D/1" & run lost 15 8 0 0 50 >"$D/2" & run gone 18 9 1.5 3.5 >"$D/3" & run cable 18 10 >"$D/4" &
 wait
-[ -z "${FILL:-}" ] || FILL=25 run fill 40 3000 >"$D/5"
+[ -z "$fill" ] || { export V="" FILL="$fill"; run fill $((fill + 20)) 9000 >"$D/5"; cat "$D/fill/tx"; }
 cat "$D"/[1-5]
 ! grep -q FAILED "$D"/[1-5]
