@@ -25,6 +25,7 @@ void ring_reset(ring_t *r, eta_format f, uint32_t rate)
     r->live = 0;
     r->gaps = 0;
     r->in_gap = false;
+    r->song = NULL;
 }
 
 int ring_put(ring_t *r, uint64_t pos, const uint8_t *s, uint32_t frames)
@@ -57,7 +58,11 @@ static void retail(ring_t *r)
     uint64_t t = r->base;
     for (int d = 1; d < RX_MAX_DACS; d++)
         if (r->live >> d & 1 && r->cur[d] < t) t = r->cur[d];
-    for (uint64_t q = r->tail; q < t && q < r->tail + r->cap; q++) r->have[q % r->cap] = r->have[q % r->cap] ? 2 : 0;
+    uint32_t i = (uint32_t)(r->tail % r->cap);
+    for (uint64_t q = r->tail; q < t && q < r->tail + r->cap; q++) {
+        r->have[i] = r->have[i] == 1 ? 2 : 0;   /* a 2 here is from the lap before: this frame never arrived */
+        if (++i == r->cap) i = 0;
+    }
     for (uint64_t q = t; q < r->tail; q++) r->have[q % r->cap] = r->have[q % r->cap] == 2;
     r->tail = t;
 }
@@ -65,6 +70,7 @@ static void retail(ring_t *r)
 /* d = 0: the leader DAC, at base (committed_pos), counting gaps. d > 0: a follower DAC at its own cursor. */
 uint32_t ring_take_dac(ring_t *r, int d, uint8_t *dst, uint32_t frames)
 {
+    if (r->song) { r->song(r, dst, frames); return frames; }
     uint64_t *c = d ? &r->cur[d] : &r->base;
     uint32_t k = 0;
     if (d && r->mute[d]) {   /* a follower starting: silence until it knows where it plays */
@@ -72,17 +78,17 @@ uint32_t ring_take_dac(ring_t *r, int d, uint8_t *dst, uint32_t frames)
         if (dst) eta_silence(r->f, dst, k);
         r->mute[d] -= k;
     }
-    for (; k < frames; k++, (*c)++) {
-        uint32_t i = (uint32_t)(*c % r->cap);
+    while (k < frames) {   /* a run at a time: frames that arrived, or a gap */
+        uint32_t i = (uint32_t)(*c % r->cap), left = frames - k < r->cap - i ? frames - k : r->cap - i, n = 1;
         uint8_t *o = dst ? dst + (size_t)k * r->bpf : NULL;
-        if (r->have[i] == 1) {
-            if (o) memcpy(o, r->buf + (size_t)i * r->bpf, r->bpf);
-            if (!d) r->in_gap = false;
-        } else {
-            if (o) eta_silence(r->f, o, 1);
-            if (!d && !r->in_gap) r->gaps++;
-            if (!d) r->in_gap = true;
-        }
+        bool got = r->have[i] == 1;
+        while (n < left && (r->have[i + n] == 1) == got) n++;
+        if (o && got) memcpy(o, r->buf + (size_t)i * r->bpf, (size_t)n * r->bpf);
+        else if (o) eta_silence(r->f, o, n);
+        if (!d && !got && !r->in_gap) r->gaps++;
+        if (!d) r->in_gap = !got;
+        k += n;
+        *c += n;
     }
     if (r->hi < r->base) r->hi = r->base;
     retail(r);

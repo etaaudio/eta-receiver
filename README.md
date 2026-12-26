@@ -1,21 +1,16 @@
-# eta-receiver
+<p align="center"><img src="https://raw.githubusercontent.com/etaaudio/ETA/main/docs/images/logo/eta-player.png" alt="ETA Receiver logo" width="128"></p>
+<h1 align="center">ETA Receiver</h1>
+<p align="center">The part of ETA that plays music on your DAC.</p>
 
-ETA's receiver: it takes bit-perfect audio from an ETA sender over Ethernet and plays it on a DAC, at the DAC's own pace. Linux, usually on a Raspberry Pi.
+**Just want to play music? You don't need anything from this page.**
 
-**To use it, download [ETA](https://github.com/etaaudio/ETA/releases/latest)** (packages for Raspberry Pi OS, Debian, Arch and others), or [ODE](https://github.com/etaaudio/open-design-endpoint-gentoo), a whole system for an SD card. This repository is for building.
+- On your computer: [get ETA for Mac or Windows](https://github.com/etaaudio/ETA/releases/latest).
+- On a Raspberry Pi: [get ODE](https://github.com/etaaudio/open-design-endpoint-gentoo#set-it-up), which has the receiver on it.
 
-- `linux/eta-rx/`: the receiver
-- `linux/eta-setup`, `eta-tune`, `eta-hwstamp`: choosing the port and DAC, and real-time settings
-- `tools/eta-tui/`: the status view in a terminal. It shows senders too, over their status sockets; it has no sender code
+This is a building block for programmers. ETA and ODE are built from parts like this one.
 
-**Uses:** [eta-protocol](https://github.com/etaaudio/eta-protocol), in the folder of that name. No sender code. [A workflow](.github/workflows/update-parts.yml) takes newer versions once they pass the tests here.
-**Used by:** [ETA](https://github.com/etaaudio/ETA) and [ODE](https://github.com/etaaudio/open-design-endpoint-gentoo).
+Under the [MIT licence](LICENSE).
 
-```sh
-git clone --recurse-submodules https://github.com/etaaudio/eta-receiver && cd eta-receiver
-make -C linux                                  # needs ALSA's headers (libasound2-dev)
-(cd tools/eta-tui && cargo build --release)
-sh tests/run.sh && sh tests/setup_test.sh && sh tests/tune_test.sh
-```
+---
 
-A receiver playing from a sender is tested in ETA, which has both. Report problems in [ETA's issues](https://github.com/etaaudio/ETA/issues). [MIT licence](LICENSE).
+**[Advanced](docs/ADVANCED.md)**: what is in here, and building it.
