@@ -74,7 +74,9 @@ static void apply_cfg(void)
         eta_histo_reset(&rx.write);
         verify_reset(&p.verify);
         eta_sync_reset(&p.sync, c.rate);
+        if (c.ahead) ahead_open(&rx.ring, c.fmt, c.rate, c.ahead, rx.verify ? &p.verify : NULL, rx_mono());
     }
+    if (rx.ring.song && !c.accepting) ahead_end(p.running);
     if (!c.open && p.running) { rx.sink->stop(0); p.running = false; }
     if (!c.open) for (int d = 1; d < RX_MAX_DACS; d++) stop_follower(d);
     p.cfg = c;
@@ -183,6 +185,11 @@ static void on_audio(const net_pkt *k, uint64_t now)
         }
     }
     const uint8_t *s = k->data + ETA_AUDIO_HDR;
+    if (rx.ring.song) {
+        int r = ahead_put(h.pos, s, h.frames, now);
+        if (r) p.counters[r == RING_LATE ? C_LATE : C_FAR]++;
+        return;
+    }
     if (rx.verify) verify_packet(&p.verify, p.cfg.fmt, h.pos, s, h.frames);
     int r = ring_put(&rx.ring, h.pos, s, h.frames);
     if (r == RING_LATE) p.counters[C_LATE]++;
@@ -228,13 +235,43 @@ static uint32_t level_us(void)
     return b > c ? b : c;
 }
 
+static uint32_t fill_frames(uint32_t level)
+{
+    return rx.sink->fill_ms ? US_FRAMES(rx.sink->fill_ms(level / 1000) * 1000) : US_FRAMES(eta_alsa_fill_us(level));
+}
+
+/* A song sent ahead (SPEC 10.4). Once started the DAC never stops until the end: it gets silence while there is nothing to play. */
+static int64_t song_cycle(uint64_t now)
+{
+    int64_t d = p.running ? rx.sink->delay(0, NULL) : 0;
+    if (d < 0) {
+        if (p.cfg.accepting) p.counters[C_UNDERRUN]++;
+        rx.sink->stop(0);
+        p.running = false;
+        ahead_dry();
+        d = 0;
+    }
+    if (!p.cfg.accepting) {
+        if (!p.running) return 0;
+        if (ahead_fading()) rx.sink->fill(0, &rx.ring, ahead_fading());   /* as much as fits */
+        else if (d <= 0) { rx.sink->stop(0); p.running = false; }
+        return d;
+    }
+    if (!p.running) p.fill = fill_frames(level_us());
+    uint32_t n = ahead_want(d < (int64_t)p.fill ? p.fill - (uint32_t)d : 0, p.running, d <= (int64_t)p.fill / 2, now);
+    if (n) rx.sink->fill(0, &rx.ring, n);
+    if (n && !p.running) { rx.sink->start(0); p.running = true; }
+    return d + n;
+}
+
 static int64_t output_cycle(uint64_t now)
 {
     if (!p.cfg.open) return 0;
+    if (rx.ring.song) return song_cycle(now);
     bool follow = p.cfg.has_target && p.cfg.accepting;
     if (!p.running) {
         uint32_t level = level_us();
-        uint32_t fill = rx.sink->fill_ms ? US_FRAMES(rx.sink->fill_ms(level / 1000) * 1000) : US_FRAMES(eta_alsa_fill_us(level));
+        uint32_t fill = fill_frames(level);
         int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : US_FRAMES(level);
         int64_t have = ring_ahead(&rx.ring);   /* a follower's lag from here: the fill below is taken from it, not added */
         if (follow && need < fill) need = fill;
@@ -322,6 +359,8 @@ static void publish(int64_t delay)
     s->packets = p.packets;
     s->bytes = p.bytes;
     s->last_audio_ns = p.last_audio_ns;
+    s->ended = !p.cfg.accepting && !p.running;
+    if (rx.ring.song) ahead_snap(s, delay);
     s->have_lag = p.running && p.sync.have;
     s->lag_ns = p.sync.have ? eta_sync_lag_ns(&p.sync, rx.lat_ns[0]) : 0;
     s->slips = p.sync.slips;
@@ -370,11 +409,12 @@ void *poll_main(void *arg)
             if (next <= now) next = now + ETA_CYCLE_NS;   /* fell behind: don't burst */
         }
         net_pkt k;
-        while (net_next(&rx.net, &k)) {
+        int in = 0;
+        for (; in < 64 && net_next(&rx.net, &k); in++) {   /* a flood must not keep the DAC waiting */
             on_packet(&k, now);
             net_release(&rx.net, &k);
         }
-        if (!rx.busy) net_wait(&rx.net, next);
+        if (!rx.busy && in < 64) net_wait(&rx.net, next);
     }
     return NULL;
 }
