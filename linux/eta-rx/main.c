@@ -250,6 +250,7 @@ int main(int argc, char **argv)
     if (ring_alloc(&rx.ring)) { fprintf(stderr, "eta-rx: out of memory\n"); return 1; }
     if (net_open(&rx.net, rx.ifname)) return 1;
     if (mlockall(MCL_CURRENT | MCL_FUTURE)) fprintf(stderr, "eta-rx: warning: mlockall: %s\n", strerror(errno));
+    ahead_alloc();
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

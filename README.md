@@ -16,6 +16,9 @@ git clone --recurse-submodules https://github.com/etaaudio/eta-receiver && cd et
 make -C linux                                  # needs ALSA's headers (libasound2-dev)
 (cd tools/eta-tui && cargo build --release)
 sh tests/run.sh && sh tests/setup_test.sh && sh tests/tune_test.sh
+sh tests/ahead_test.sh                         # whole songs sent ahead, over a virtual cable
 ```
+
+**Memory:** while ETA Player sends whole songs ahead, `eta-rx` may take all free memory but 100 MB for them. It gives it back when the music ends. With several DACs at once, songs are not sent ahead.
 
 A receiver playing from a sender is tested in ETA, which has both. Report problems in [ETA's issues](https://github.com/etaaudio/ETA/issues). [MIT licence](LICENSE).

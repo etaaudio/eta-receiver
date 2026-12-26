@@ -13,5 +13,6 @@ T="rx_peers ring"
 if [ "$(uname)" = Linux ]; then   # usbfs, ALSA's headers
     $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c tests/test_usb_out.c -o "$OUT/test_usb_out"; T="$T usb_out"
     $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c tests/test_alsa_out.c -o "$OUT/test_alsa_out"; T="$T alsa_out"
+    $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c linux/eta-rx/ahead.c tests/test_ahead.c -o "$OUT/test_ahead"; T="$T ahead"
 fi
 for t in $T; do echo "== $t"; "$OUT/test_$t"; done

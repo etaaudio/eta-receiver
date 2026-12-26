@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "eta_ahead.h"
 #include "eta_format.h"
 #include "eta_histo.h"
 #include "eta_proto.h"
@@ -109,7 +110,7 @@ int  net_send(net_t *n, const rx_addr *dst, const uint8_t *buf, size_t len);   /
 uint32_t net_max_packet(const net_t *n, const rx_addr *peer);   /* MTU, minus 48 on UDP; capped at 8,960 */
 
 /* ---- ring.c: receive ring addressed by wire position ---- */
-typedef struct {
+typedef struct ring {
     uint8_t *buf, *have;
     uint32_t cap;
     uint16_t bpf;
@@ -122,6 +123,7 @@ typedef struct {
     uint32_t mute[RX_MAX_DACS];   /* follower DACs: silent frames to give before reading again (a start) */
     uint32_t gaps;
     bool in_gap;
+    void (*song)(struct ring *r, uint8_t *dst, uint32_t frames);   /* the leader DAC plays a song sent ahead (ahead.c), not this ring */
 } ring_t;
 
 enum { RING_OK, RING_LATE, RING_FAR };
@@ -189,6 +191,7 @@ typedef struct {
     rx_addr peer;
     bool has_target;       /* revision 1.9: a group follower, holding the leader's lag (SPEC 10.3) */
     int32_t target_ns;
+    uint32_t ahead;        /* revision 1.19: a song sent ahead, this many frames at most; 0: an ordinary stream */
     uint8_t dacs;          /* revision 1.10: the DACs open for this stream, bit d = DAC d (bit 0, the leader, always) */
 } rx_cfg;
 
@@ -215,7 +218,24 @@ typedef struct {
         double sim_pos;
     } dac[RX_MAX_DACS];
     verify_t verify;
+    bool ended;            /* revision 1.19: after CLOSE, the DAC has played the end */
+    uint64_t arrived_to, song_base;   /* a song sent ahead: SPEC 10.4 */
+    int holes;
+    eta_range hole[ETA_NACK_MAX];
 } rx_snap;
+
+/* ---- ahead.c: songs sent ahead (SPEC 10.4) ---- */
+extern const char *ahead_meminfo;
+void     ahead_alloc(void);            /* once, after mlockall */
+uint64_t ahead_room(void);             /* helper: bytes a song may take now */
+void     ahead_mind(bool playing);     /* helper: looks at the memory, or gives it back a piece at a time */
+void     ahead_open(ring_t *r, eta_format f, uint32_t rate, uint32_t cap, verify_t *v, uint64_t now);   /* poll, from here on */
+int      ahead_put(uint64_t pos, const uint8_t *s, uint32_t frames, uint64_t now);
+uint32_t ahead_want(uint32_t want, bool running, bool low, uint64_t now);   /* frames to give the DAC now */
+void     ahead_dry(void);
+void     ahead_end(bool running);
+uint32_t ahead_fading(void);           /* frames of the end the DAC hasn't got yet */
+void     ahead_snap(rx_snap *o, int64_t delay);
 
 typedef struct {
     _Atomic uint32_t head, tail;
