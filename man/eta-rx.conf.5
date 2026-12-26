@@ -109,8 +109,10 @@ Experimental, with
 and busy mode:
 drive a USB DAC (USB Audio 2) without ALSA: fewer interrupts, and buffers of 10 ms or more.
 A DAC it can't drive plays through ALSA: one that isn't a high speed USB Audio 2 device with
-feedback, one that takes formats only ALSA can send (such as native DSD), or one with more audio or
-MIDI interfaces.
+feedback, one that takes formats only ALSA can send, or one with more audio or MIDI interfaces.
+Native DSD goes this way too when ALSA names one setting of the DAC for it that is for nothing else;
+DACs that need a command of their own for DSD (TEAC, Esoteric, Denon, Marantz, Luxman, HiBy) play
+through ALSA.
 So does a DAC that stops taking sound this way, until another output is chosen or eta-rx restarts,
 and a DAC plugged in or chosen after eta-rx started, until it restarts.
 .TP

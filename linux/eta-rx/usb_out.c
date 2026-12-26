@@ -47,6 +47,7 @@ static struct {
     char dev[64], name[64];      /* rx.dev[0] and its name when it was taken */
     char refused[64];            /* it was taken and couldn't be driven: left to ALSA */
     int card;
+    eta_format dsd;              /* what its raw setting takes, if d.dsd: DSD_U32_BE or _LE */
     eta_caps caps;
     uint8_t *mem;
     char said[160];              /* the last reason logged */
@@ -80,7 +81,7 @@ static void say(const char *why)   /* once per reason: caps() runs every second 
 static uint8_t bytes(eta_format format)   /* a sample; 0: not one of ours */
 {
     for (int k = 0; k < 3; k++) if (fmts[k] == format) return (uint8_t)(k + 2);
-    return 0;
+    return u.d.dsd && format == u.dsd ? DAC_DSD : 0;
 }
 
 static bool fits(eta_cap_entry e) { return dac_fits(&u.d, bytes(e.format), e.rate); }   /* if its clock does: that answers only once the DAC is ours */
@@ -160,6 +161,40 @@ static bool usb_path(char dev[64], char *out, size_t cap)
     return ok;
 }
 
+/* Native DSD. The descriptors say "raw data" at most; that it is DSD, and in which byte order, snd-usb-audio knows
+ * from its own list of DACs, and says in stream0. True: that is the one setting the descriptors call raw, and nothing
+ * else plays there. Anything less certain would be loud noise. */
+static bool find_dsd(const uint8_t *b, const char *dev)
+{
+    /* These switch between PCM and DSD with a request of their own (snd_usb_select_mode_quirk): TEAC and Esoteric,
+     * Denon and Marantz, Luxman (two), HiBy. ponytail: by maker, as Linux 6.18 has them; ALSA doesn't tell. */
+    static const uint16_t ask[] = { 0x0644, 0x154e, 0x1852, 0x3255, 0xc502 };
+    char id[48], path[96], line[160];
+    int sub = 0, itf = -1, alt = -1, n = 0;
+    bool ok = u.d.raw.alt;
+    for (size_t i = 0; i < sizeof ask / sizeof ask[0]; i++) if ((b[8] | b[9] << 8) == ask[i]) return false;
+    if (sscanf(dev, "hw:CARD=%47[^,],DEV=%d", id, &sub) < 1) return false;
+    snprintf(path, sizeof path, ASOUND "/%s/stream%d", id, sub);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    while (fgets(line, sizeof line, f) && strncmp(line, "Capture", 7)) {
+        if (sscanf(line, " Interface %d", &itf) == 1 || sscanf(line, " Altset %d", &alt) == 1) continue;
+        char *p = strstr(line, " Format:"), *save;
+        if (!p || !strstr(p, "DSD")) continue;
+        n++;
+        ok = ok && itf == u.d.as_if && alt == u.d.raw.alt;
+        int orders = 0;
+        for (p = strtok_r(p + 8, " \n", &save); p; p = strtok_r(NULL, " \n", &save)) {
+            if (!strcmp(p, "DSD_U32_BE")) { u.dsd = ETA_FMT_DSD_U32_BE; orders++; }
+            else if (!strcmp(p, "DSD_U32_LE")) { u.dsd = ETA_FMT_DSD_U32_LE; orders++; }
+            else if (strcmp(p, "SPECIAL")) ok = false;
+        }
+        ok = ok && orders == 1;
+    }
+    fclose(f);
+    return ok && n == 1;
+}
+
 /* Takes the leader DAC, for which ALSA offers `alsa`, from snd-usb-audio. NULL, or why not (ALSA plays then). */
 static const char *take(const eta_caps *alsa)
 {
@@ -183,7 +218,7 @@ static const char *take(const eta_caps *alsa)
     ssize_t n = read(u.fd, b, sizeof b);
     const char *r = NULL;
     if (n <= 0 || ioctl(u.fd, USBDEVFS_GET_SPEED) != HIGH_SPEED || !dac_parse(&u.d, b, (size_t)n) || u.d.more) r = "this DAC isn't a high speed USB Audio 2 device with feedback and nothing but one output: ALSA plays";
-    else if ((r = lacks(alsa, fits))) ;   /* before the DAC is touched: giving it back takes a moment, and a sender may be opening it */
+    else if (u.d.dsd = find_dsd(b, dev), (r = lacks(alsa, fits))) ;   /* before the DAC is touched: giving it back takes a moment, and a sender may be opening it */
     else if ((u.mem = mmap(NULL, MEM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, u.fd, 0)) == MAP_FAILED) { u.mem = NULL; r = "no USB memory: ALSA plays"; }
     if (r) {
         close(u.fd);
@@ -325,7 +360,7 @@ static int open_(int d, eta_format f, uint32_t rate)
     if (!u.direct) return (alsa_sink.open)(d, f, rate);
     if (d) return ETA_ERR_NO_DAC;
     uint8_t n = bytes(f);
-    if (!n || !u.d.set[n - 2].alt) return ETA_ERR_UNSUPPORTED_FORMAT;
+    if (!n || !(n == DAC_DSD ? u.d.raw : u.d.set[n - 2]).alt) return ETA_ERR_UNSUPPORTED_FORMAT;
     keep_out();
     halt();
     if (!u.dead && !dac_set(&u.d, u.fd, n, rate)) u.dead = true;
@@ -333,7 +368,7 @@ static int open_(int d, eta_format f, uint32_t rate)
     uint32_t b = atomic_load(&rx.buffer_us) / 1000;   /* 3 x 4 ms queued, 3 x 2 for small buffers, 4 x 1 for the smallest */
     atomic_store(&u.fill_ms, b >= 40 ? 12 : b >= 15 ? 6 : 4);
     u.us = b >= 40 ? 4000 : b >= 15 ? 2000 : 1000;
-    u.stride = n * 2u;
+    u.stride = (n == DAC_DSD ? 4 : n) * 2u;
     atomic_store(&u.live, true);
     return 0;
 }
