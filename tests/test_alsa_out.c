@@ -13,10 +13,12 @@ struct _snd_pcm_hw_params { unsigned rate; };
 struct _snd_pcm_sw_params { int x; };
 struct _snd_pcm_info { int x; };
 enum { FRAMES = 8192 };
-/* test_open.c: also S16 and 96 kHz, a buffer of 40 ms as asked for, and cards that take their time to open, or refuse. They play no more
- * than 5 ms between two looks: a busy machine doesn't run them dry. */
+/* test_open.c: also S16 and 96 kHz (not card 2), a buffer of 40 ms as asked for, and cards that take their time to open, or refuse. They
+ * play no more than 5 ms between two looks: a busy machine doesn't run them dry. Card 11 is card 1 plugged in again. */
 static bool wide;
 static _Atomic bool refuses;
+static _Atomic bool beside;                   /* another card came */
+static _Atomic bool plays_on[RX_MAX_DACS];   /* started, and not stopped since */
 static _Atomic uint8_t heard[RX_MAX_DACS];   /* the first byte of what each was given last, but for silence */
 
 static bool there(snd_pcm_t *h) { return h->card == card; }
@@ -50,9 +52,9 @@ int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
     opened++;
     return 0;
 }
-int snd_pcm_close(snd_pcm_t *h) { free(h->mem); free(h); closed++; return 0; }
-int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = true; h->t0 = h->looked = rx_mono(); return 0; }
-int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = false; h->written = 0; return 0; }
+int snd_pcm_close(snd_pcm_t *h) { plays_on[h->dev] = false; free(h->mem); free(h); closed++; return 0; }
+int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = true; h->t0 = h->looked = rx_mono(); return 0; }
+int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = false; h->written = 0; return 0; }
 int snd_pcm_prepare(snd_pcm_t *h) { return there(h) ? 0 : -ENODEV; }
 int snd_pcm_mmap_begin(snd_pcm_t *h, const snd_pcm_channel_area_t **ar, snd_pcm_uframes_t *off, snd_pcm_uframes_t *n)
 {
@@ -77,9 +79,9 @@ size_t snd_pcm_info_sizeof(void) { return sizeof(snd_pcm_info_t); }
 int snd_pcm_hw_params_any(snd_pcm_t *h, snd_pcm_hw_params_t *p) { (void)p; return there(h) ? 0 : -ENODEV; }
 int snd_pcm_hw_params_set_rate_resample(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned v) { (void)h; (void)p; (void)v; return 0; }
 int snd_pcm_hw_params_set_access(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_access_t v) { (void)h; (void)p; (void)v; return 0; }
-int snd_pcm_hw_params_set_format(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_format_t f) { (void)p; h->width = f == SND_PCM_FORMAT_S16_LE ? 2 : 4; return f == SND_PCM_FORMAT_S32_LE || (wide && f == SND_PCM_FORMAT_S16_LE) ? 0 : -EINVAL; }
+int snd_pcm_hw_params_set_format(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_format_t f) { (void)p; h->width = f == SND_PCM_FORMAT_S16_LE ? 2 : 4; return f == SND_PCM_FORMAT_S32_LE || (wide && h->card != 2 && f == SND_PCM_FORMAT_S16_LE) ? 0 : -EINVAL; }
 int snd_pcm_hw_params_set_channels(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned v) { (void)h; (void)p; (void)v; return 0; }
-int snd_pcm_hw_params_test_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)h; (void)p; (void)d; return r == 48000 || (wide && r == 96000) ? 0 : -EINVAL; }
+int snd_pcm_hw_params_test_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)p; (void)d; return r == 48000 || (wide && h->card != 2 && r == 96000) ? 0 : -EINVAL; }
 int snd_pcm_hw_params_set_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)d; h->rate = p->rate = r; return 0; }
 int snd_pcm_hw_params_set_period_time_near(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned *v, int *d) { (void)h; (void)p; (void)v; (void)d; return 0; }
 int snd_pcm_hw_params_set_buffer_time_near(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned *v, int *d) { (void)h; (void)p; (void)v; (void)d; return 0; }
@@ -102,16 +104,16 @@ int snd_pcm_sw_params(snd_pcm_t *h, snd_pcm_sw_params_t *p) { (void)h; (void)p; 
 int snd_pcm_info(snd_pcm_t *h, snd_pcm_info_t *i) { (void)h; (void)i; return 0; }
 int snd_pcm_info_get_card(const snd_pcm_info_t *i) { (void)i; return 0; }
 int snd_card_get_name(int c, char **n) { (void)c; *n = strdup("Test DAC"); return 0; }
-/* alsa_outputs: no cards to list */
-int snd_card_next(int *c) { *c = -1; return 0; }
-int snd_ctl_open(snd_ctl_t **c, const char *n, int m) { (void)c; (void)n; (void)m; return -ENODEV; }
+/* alsa_outputs: no cards to list, unless wide: the one that is there */
+int snd_card_next(int *c) { *c = wide && card && *c < 0 ? 0 : -1; return 0; }
+int snd_ctl_open(snd_ctl_t **c, const char *n, int m) { (void)c; (void)n; (void)m; return wide ? 0 : -ENODEV; }
 int snd_ctl_close(snd_ctl_t *c) { (void)c; return 0; }
 size_t snd_ctl_card_info_sizeof(void) { return 1; }
-int snd_ctl_card_info(snd_ctl_t *c, snd_ctl_card_info_t *i) { (void)c; (void)i; return -1; }
-const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return ""; }
+int snd_ctl_card_info(snd_ctl_t *c, snd_ctl_card_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
+const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return card % 10 == 2 || beside ? "Second" : "First"; }
 const char *snd_ctl_card_info_get_name(const snd_ctl_card_info_t *i) { (void)i; return ""; }
-int snd_ctl_pcm_next_device(snd_ctl_t *c, int *d) { (void)c; *d = -1; return 0; }
-int snd_ctl_pcm_info(snd_ctl_t *c, snd_pcm_info_t *i) { (void)c; (void)i; return -1; }
+int snd_ctl_pcm_next_device(snd_ctl_t *c, int *d) { (void)c; *d = wide && *d < 0 ? 0 : -1; return 0; }
+int snd_ctl_pcm_info(snd_ctl_t *c, snd_pcm_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
 void snd_pcm_info_set_device(snd_pcm_info_t *i, unsigned v) { (void)i; (void)v; }
 void snd_pcm_info_set_subdevice(snd_pcm_info_t *i, unsigned v) { (void)i; (void)v; }
 void snd_pcm_info_set_stream(snd_pcm_info_t *i, snd_pcm_stream_t v) { (void)i; (void)v; }

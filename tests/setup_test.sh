@@ -188,6 +188,31 @@ expect "firstboot adds the HAT overlay" '^dtoverlay=hifiberry-digi-pro$' "$T/f8/
 expect "firstboot reboots once" "would run: systemctl --no-block reboot"
 [ ! -e "$T/f8/root/etc/eta-rx.conf" ] && echo "ok: no config before the reboot" || { echo "FAIL: wrote a config before the reboot"; fails=$((fails + 1)); }
 
+# Still no card with the overlay in place: it doesn't reboot again and again, and a USB DAC plays.
+run f8 receiver --firstboot
+if echo "$OUT" | grep -q "would run: systemctl"; then echo "FAIL: firstboot reboots again"; fails=$((fails + 1)); else echo "ok: firstboot doesn't reboot twice"; fi
+[ "$(grep -c '^dtoverlay=' "$T/f8/root/boot/firmware/config.txt")" = 1 ] && echo "ok: the overlay is there once" || { echo "FAIL: overlay added again"; fails=$((fails + 1)); }
+card f8 0 DAC "USB-Audio - Some USB DAC" usb
+run f8 receiver --firstboot
+expect "firstboot picks a USB DAC beside a HAT that doesn't work" '^alsa_device = hw:CARD=DAC,DEV=0$' "$T/f8/root/etc/eta-rx.conf"
+
+machine f8b; port f8b eth0 wired 1 up   # the line can't be added: no reboot for nothing
+cp -r "$T/f7/proc" "$T/f8b/"; mkdir -p "$T/f8b/dt/hat"; printf 'Digi2 Pro\000' > "$T/f8b/dt/hat/product"
+mkdir -p "$T/f8b/root/boot/firmware/config.txt.bak/config.txt"; : > "$T/f8b/root/boot/firmware/config.txt"
+run f8b receiver --firstboot
+if echo "$OUT" | grep -q "would run: systemctl"; then echo "FAIL: reboots without the overlay"; fails=$((fails + 1)); else echo "ok: no reboot when the overlay can't be added"; fi
+
+# The power goes while the config is written: the next boot finds none, and writes it whole.
+machine f8c; port f8c eth0 wired 1 up; card f8c 0 DAC "USB-Audio - Some USB DAC" usb
+mkdir "$T/cut"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$*" in *"k=mode"*) kill -9 $PPID ;; esac\nexec %s "$@"\n' "$(command -v awk)" > "$T/cut/awk"; chmod +x "$T/cut/awk"
+PATH=$T/cut:$PATH run f8c receiver --firstboot
+[ ! -e "$T/f8c/root/etc/eta-rx.conf" ] && echo "ok: no half-written config" || { echo "FAIL: half a config, and first boot never runs again"; fails=$((fails + 1)); }
+run f8c receiver --firstboot
+expect "the next boot writes it whole" '^alsa_device = hw:CARD=DAC,DEV=0$' "$T/f8c/root/etc/eta-rx.conf"
+[ "$(ls "$T/f8c/root/etc")" = eta-rx.conf ] && echo "ok: nothing else left there" || { echo "FAIL: leftovers: $(ls "$T/f8c/root/etc")"; fails=$((fails + 1)); }
+
 machine f9; port f9 eth0 wired 1 up; card f9 0 sndrpihifiberry "RPi-simple - snd_rpi_hifiberry_digi"
 run f9 receiver --firstboot
 expect "firstboot picks an S/PDIF HAT" '^alsa_device = hw:CARD=sndrpihifiberry,DEV=0$' "$T/f9/root/etc/eta-rx.conf"
@@ -251,6 +276,11 @@ echo "#1 SMP PREEMPT Debian" > "$T/m2/proc/sys/kernel/version"
 : > "$T/m2/sys/devices/system/cpu/isolated"
 run m2 check
 expect "check: plain kernel, nothing isolated" "kernel PREEMPT_RT: no; poll_cpu 3 isolated: no"
+
+# eta-rx ends by itself, without an error, when its network adapter comes back as a new port: only its service brings it back.
+OUT=
+expect "systemd starts eta-rx again whenever it ends" '^Restart=always$' linux/eta-rx/eta-rx.service
+expect "and so does OpenRC" '^supervisor=supervise-daemon$' linux/eta-rx/eta-rx.openrc
 
 echo
 [ "$fails" = 0 ] && echo "setup_test: all passed" || { echo "setup_test: $fails failed"; exit 1; }

@@ -211,14 +211,18 @@ hat_check() {
     cfg=$ROOT/boot/firmware/config.txt
     [ -e "$cfg" ] || cfg=$ROOT/boot/config.txt
     warn "HAT $vendor $product is fitted, but Linux shows no sound card for it."
-    if [ -n "$overlay" ] && [ -e "$cfg" ]; then
+    if [ -n "$overlay" ] && grep -Eq "^[[:space:]]*dtoverlay=$overlay([,[:space:]]|\$)" "$cfg" 2>/dev/null; then   # another reboot changes nothing
+        note "dtoverlay=$overlay is in $cfg already: reboot if it is new, else use the line its maker gives"
+    elif [ -n "$overlay" ] && [ -e "$cfg" ]; then
         if [ "$FIRSTBOOT" = 1 ] || { [ "$INTERACTIVE" = 1 ] && yes_no "  Add dtoverlay=$overlay to $cfg (a reboot is needed)?" y; }; then
-            cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"
-            if [ "$FIRSTBOOT" = 1 ]; then
-                echo "eta-setup: added dtoverlay=$overlay; rebooting once"
-                run_cmd systemctl --no-block reboot
-            else ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."; fi
-            exit 0
+            if cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"; then
+                if [ "$FIRSTBOOT" = 1 ]; then
+                    echo "eta-setup: added dtoverlay=$overlay; rebooting once"
+                    run_cmd systemctl --no-block reboot
+                else ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."; fi
+                exit 0
+            fi
+            warn "could not write $cfg"
         fi
         note "add the line dtoverlay=$overlay to $cfg, reboot, and run eta-setup again"
     else
@@ -467,18 +471,21 @@ setup_receiver() {
     fi
 
     mkdir -p "$(dirname "$CONF")"
+    new=$CONF
     if [ -e "$CONF" ]; then cp "$CONF" "$CONF.bak"
     else
+        new=$CONF.new   # its own name only when it is whole: first boot is over once that is there
         t=$(template eta-rx.conf eta-rx/eta-rx.conf)
         [ -n "$t" ] || die "can't find the eta-rx.conf template (is ETA installed?)"
-        cp "$t" "$CONF"
+        cp "$t" "$new"
     fi
-    set_key "$CONF" interface "$IFACE" '%s = %s'
-    set_key "$CONF" alsa_device "$DAC" '%s = %s'
-    set_key "$CONF" mode "$MODE" '%s = %s'
-    [ -n "$FAIR" ] && set_key "$CONF" fair_server_ns "$FAIR" '%s = %s'
-    set_key "$CONF" buffer_ms "$BUFFER" '%s = %s'
-    [ -n "${LABEL:-}" ] && set_key "$CONF" dac_label "$LABEL" '%s = %s'
+    set_key "$new" interface "$IFACE" '%s = %s'
+    set_key "$new" alsa_device "$DAC" '%s = %s'
+    set_key "$new" mode "$MODE" '%s = %s'
+    [ -n "$FAIR" ] && set_key "$new" fair_server_ns "$FAIR" '%s = %s'
+    set_key "$new" buffer_ms "$BUFFER" '%s = %s'
+    [ -n "${LABEL:-}" ] && set_key "$new" dac_label "$LABEL" '%s = %s'
+    [ "$new" = "$CONF" ] || { sync "$new"; mv "$new" "$CONF"; }
     echo
     if [ "$CONFIG_ONLY" = 1 ]; then
         echo "eta-receiver: wrote /etc/eta-rx.conf (interface $IFACE, DAC $DAC, mode $MODE); sudo eta-setup to change it"

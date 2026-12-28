@@ -27,7 +27,7 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { rx_addr a; size_t len; uint8_t b[256]; } in[16];
 static unsigned in_h, in_t;
 static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos; } plays;   /* who = 0: nobody */
-static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender */
+static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender. A CAPS' code is how many formats it lists, a STATUS' the state */
 static _Atomic bool stuck;       /* the polling thread stops where it has handed on an OPEN */
 static _Atomic bool early;       /* an OPEN_OK came before the polling thread takes that sender's sound */
 
@@ -63,9 +63,10 @@ int net_send(net_t *n, const rx_addr *dst, const uint8_t *b, size_t len)
     assert(eta_tlv_index_build(b, len, &t) >= 0);
     if (b[3] == ETA_T_OPEN_OK && snap().cfg_seq != cfg().seq) early = true;
     int tag = b[3] == ETA_T_ERROR ? ETA_TAG_ERROR_CODE : b[3] == ETA_T_OPEN_OK ? ETA_TAG_GENERATION : 0;
+    uint16_t code = b[3] == ETA_T_CAPS ? (uint16_t)(t.n[ETA_TAG_FORMATS] / 5) : b[3] == ETA_T_STATUS ? t.v[ETA_TAG_STATE][0] : tag ? eta_get16(t.v[tag]) : 0;
     pthread_mutex_lock(&mu);
     said[dst->mac[5]][b[3]].any = true;
-    said[dst->mac[5]][b[3]].code = tag ? eta_get16(t.v[tag]) : 0;
+    said[dst->mac[5]][b[3]].code = code;
     pthread_mutex_unlock(&mu);
     return 0;
 }
@@ -87,6 +88,8 @@ double sim_played(int d, uint64_t *r, uint64_t *w) { (void)d; *r = *w = 0; retur
 void dnssd_announce(const char *n, const char *i, const uint8_t id[ETA_DEVID_LEN], bool u, bool r) { (void)n; (void)i; (void)id; (void)u; (void)r; }
 void dnssd_poll(void) { }
 void dnssd_stop(void) { }
+static _Atomic unsigned port = 5;     /* the network port's number */
+unsigned if_nametoindex(const char *n) { (void)n; return port; }
 int status_open(const char *p) { (void)p; return 0; }
 static const char *_Atomic command;   /* for the status socket */
 static _Atomic unsigned turns;        /* of the helper's loop */
@@ -137,6 +140,14 @@ static void follow(int who, uint16_t gen)   /* SYNC: another receiver leads */
     PUT(ETA_TAG_GENERATION, g, 2); PUT(ETA_TAG_TARGET_LAG, lag, 4);
     say(who);
 }
+static void bye(int who, uint16_t gen)
+{
+    uint8_t g[2];
+    eta_put16(g, gen);
+    eta_ctrl_begin(m, sizeof m, ETA_T_CLOSE, (uint16_t)who);
+    PUT(ETA_TAG_GENERATION, g, 2);
+    say(who);
+}
 static bool hear(uint8_t tone) { for (int d = 0; d < rx.ndev; d++) if (heard[d] != tone) return false; return true; }
 
 /* After its OPEN_OK: that sender's sound, until another's. Every DAC plays it, from its first frame on. */
@@ -169,13 +180,25 @@ static void a_second(void)   /* goes by while the sound plays on: each sender ma
     UNTIL(snap().last_audio_ns >= t);
 }
 
+static void silence(void)   /* its sound just stops: the stream ends after T_IDLE */
+{
+    pthread_mutex_lock(&mu);
+    plays.who = 0;
+    pthread_mutex_unlock(&mu);
+    later += 2001 * MS;
+    UNTIL(!cfg().open && snap().cfg_seq == cfg().seq);
+}
+
 static char dir[] = "/tmp/eta-open-XXXXXX";
 static volatile int stop_;
 static pthread_t threads[2];
-static void *helper(void *x) { (void)x; helper_run("test", dir, 0, "", &stop_); return NULL; }
+static _Atomic bool ended;
+static void *helper(void *x) { (void)x; helper_run("test", dir, 0, "", &stop_); ended = true; return NULL; }
 static void begin(int dacs)
 {
     rx.ndev = dacs;
+    rx.net.ifindex = (int)port;
+    ended = false;
     stop_ = 0;
     atomic_store(&rx.quit, false);
     pthread_create(&threads[0], NULL, helper, NULL);
@@ -206,12 +229,28 @@ int main(void)
         wait(&how);
         snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
         snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/buffer_ms", dir); unlink(f);
         return rmdir(dir) || how;
     }
     assert(!ring_alloc(&rx.ring));
     ahead_alloc();
     begin(2);
-    for (int who = 3; who; who--) { hello(who); UNTIL(told(who, ETA_T_CAPS, 0)); }
+
+    /* The DAC is unplugged before anyone was ever paired: the first sender hears that there is none (SPEC 12.2). */
+    unsigned t = turns;
+    UNTIL(turns != t);
+    card = 0;
+    later += 2001 * MS;
+    t = turns;
+    UNTIL(turns - t >= 3);
+    hello(1);
+    UNTIL(told(1, ETA_T_CAPS, 0));
+    card = 1;
+    later += 1001 * MS;
+    UNTIL(told(1, ETA_T_CAPS, 4));
+    puts("ok: a DAC unplugged before the first pairing");
+
+    for (int who = 3; who; who--) { hello(who); UNTIL(told(who, ETA_T_CAPS, 4)); }
 
     /* A new song in a smaller format, and the CLOSE of the one before was lost: its frames are too large for the DACs as they are now. */
     for (int i = 0; i < 5; i++) {
@@ -238,7 +277,7 @@ int main(void)
     forget();
     ask(1, gen++, S16, 44100, 0);
     hello(1);
-    UNTIL(told(1, ETA_T_CAPS, 0));
+    UNTIL(told(1, ETA_T_CAPS, 4));
     assert(!told(1, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT) || rx_mono() - since >= 1000 * MS);   /* one ERROR a second */
     later += 5001 * MS;
     UNTIL(opened == closed);   /* hog = off: other programs may have every DAC now, the one beside it too */
@@ -277,13 +316,35 @@ int main(void)
     play(2, 600, S16, 48000, TAKEOVER);
     puts("ok: the same number from another sender");
 
+    /* A DAC that takes long to open: its sender has given up when the OPEN_OK comes, and asks again under another number. The DACs stay
+     * open for that, or it would never play (SPEC 12.2: reopen if the format changed). Nothing of the stream before is heard. */
+    play(1, gen++, S16, 48000, TAKEOVER);
+    int n = opened;
+    forget();
+    ask(1, gen, S16, 48000, 0);
+    UNTIL(told(1, ETA_T_OPEN_OK, gen));
+    assert(opened == n && !plays_on[0] && !plays_on[1]);
+    sound(1, gen++, S16, 48000, 0);
+    assert(opened == n);
+    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that came */
+        if (i == 0) { bye(1, (uint16_t)(gen - 1)); UNTIL(!cfg().accepting); }
+        if (i == 1) silence();
+        if (i == 2) { command = "buffer 40"; UNTIL(!command); }
+        if (i == 6) { beside = true; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
+        n = opened;
+        play(i < 3 ? 1 : 2, gen++, i < 4 ? S16 : S32, i < 5 ? 48000 : 96000, i == 3 ? TAKEOVER : 0);
+        assert(opened == n + 2);
+    }
+    beside = false;
+    puts("ok: a slow DAC stays open for the same sender's next OPEN");
+
     /* The polling thread is held up: the DACs stay as they are until it is back, and the helper goes on with the rest. */
     forget();
     stuck = true;
-    int n = opened;
+    n = opened;
     ask(2, 601, S32, 96000, 0);
     UNTIL(!cfg().accepting);
-    unsigned t = turns;
+    t = turns;
     UNTIL(turns - t >= 20);
     assert(opened == n && !told(2, ETA_T_OPEN_OK, 601));
     stuck = false;
@@ -294,13 +355,72 @@ int main(void)
 
     /* Songs sent ahead, to one DAC: the next stream starts when the last 5 ms have been played (SPEC 10.4). */
     begin(1);
+    play(1, 699, S16, 48000, SONG);
+    n = opened;
     play(1, 700, S16, 48000, SONG);
+    assert(opened == n);
     play(1, 701, S32, 96000, 0);
     play(1, 702, S32, 96000, SONG);
     play(1, 703, S16, 48000, SONG);
     play(2, 703, S32, 96000, SONG | TAKEOVER);
     end();
     puts("ok: after a song sent ahead");
+
+    /* The DAC is unplugged while nothing plays: the senders hear it, and when it is back (SPEC 12.2). Held by the receiver or not. */
+    begin(1);
+    for (int held = 0; held < 2; held++) {
+        rx.hog = held;
+        play(1, gen++, S16, 48000, 0);
+        silence();
+        if (!held) { later += 5001 * MS; UNTIL(opened == closed); }
+        card = 0;
+        later += 2001 * MS;
+        UNTIL(told(1, ETA_T_CAPS, 0));
+        UNTIL(told(1, ETA_T_STATUS, ETA_ST_NO_DAC));
+        card = 1;
+        later += 1001 * MS;
+        UNTIL(told(1, ETA_T_CAPS, 4));
+        UNTIL(told(1, ETA_T_STATUS, ETA_ST_IDLE));
+    }
+    play(1, gen++, S16, 48000, 0);
+    silence();
+    forget();
+    card = 11;   /* out and in again between two looks: what the receiver holds is gone all the same */
+    later += 2001 * MS;
+    UNTIL(told(1, ETA_T_CAPS, 0) || told(1, ETA_T_CAPS, 4));
+    later += 1001 * MS;
+    UNTIL(told(1, ETA_T_CAPS, 4));
+    puts("ok: a DAC unplugged while nothing plays");
+
+    /* Another DAC in its place: its own formats. */
+    rx.hog = false;
+    later += 5001 * MS;
+    UNTIL(opened == closed);
+    card = 2;
+    later += 2001 * MS;
+    UNTIL(told(1, ETA_T_CAPS, 1));
+    puts("ok: another DAC in its place");
+
+    end();
+
+    /* A USB network adapter out and in again: a new port to Linux. The receiver ends, for its service to start it on that one, but only
+     * once the port is there and the music that has arrived has played. */
+    card = 1;
+    begin(1);
+    play(1, gen++, S16, 48000, 0);
+    for (int gone = 0; gone < 2; gone++) {
+        port = gone ? 0 : 9;
+        if (gone) silence();
+        later += 1001 * MS;
+        t = turns;
+        UNTIL(turns - t >= 3 || ended);
+        assert(!ended);
+    }
+    port = 9;
+    later += 1001 * MS;
+    UNTIL(ended);
+    end();
+    puts("ok: a network port that is back as another one");
 
     for (int d = 0; d < 2; d++) alsa_sink.close(d);
     assert(opened == closed);

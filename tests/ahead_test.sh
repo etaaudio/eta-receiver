@@ -1,5 +1,6 @@
 #!/bin/sh
 # Songs sent ahead (SPEC 10.4) to the real eta-rx with a simulated DAC, over a virtual cable: every sample is checked where the DAC gets it.
+# And a network port that goes away and comes back.
 # sh tests/ahead_test.sh, after make -C linux; all runs at once, about 20 s. FILL=40: also fills this computer's memory for 40 s, at 19 MB/s, and wants it back.
 set -u
 fill=${FILL:-}; unset FILL
@@ -28,9 +29,22 @@ run() {
     { [ -z "$V" ] || grep -q 'verify: PASS.* 0 mismatched samples, 0 frames missing' "$d/rx"; } && [ $a = 0 ] && { echo "ok $n"; return; }
     echo "FAILED $n"; cat "$d/tx" "$d/rx"; tail -20 "$d/err"
 }
+# A USB network adapter out and in again: meanwhile eta-rx waits without using the processor, and then it ends, for its service to start it anew.
+port() {
+    mkdir "$D/port"; printf 'interface = rport\nmode = sleep\ndnssd = off\nstate_dir = %s\n' "$D/port" >"$D/port/conf"
+    ip link add sport type veth peer name rport && ip link set rport up && ip link set sport up
+    "$RX" --config "$D/port/conf" --no-alsa --seconds 15 --status-socket "$D/port/sock" 2>"$D/port/err" & p=$!
+    sleep 1; ip link del sport; sleep 1
+    a=$(awk '{ print $14 + $15 }' "/proc/$p/stat"); sleep 2; a=$(($(awk '{ print $14 + $15 }' "/proc/$p/stat") - a))   # in 1/100 s
+    ip link add sport type veth peer name rport && ip link set rport up; sleep 3; kill -0 $p 2>/dev/null; gone=$?; ip link del sport
+    if [ $gone = 0 ]; then echo "FAILED port: still on the one that is gone"; elif [ "$a" -gt 60 ]; then echo "FAILED port: $((a / 2)) % of the processor"; else echo "ok port"; return; fi
+    cat "$D/port/err"
+}
 export V=--verify
-run whole 15 8 >"$D/1" & run lost 15 8 0 0 50 >"$D/2" & run gone 18 9 1.5 3.5 >"$D/3" & run cable 18 10 >"$D/4" &
+run whole 15 8 >"$D/1" & run lost 15 8 0 0 50 >"$D/2" & run gone 18 9 1.5 3.5 >"$D/3" & run cable 18 10 >"$D/4" & port >"$D/6" &
 wait
 [ -z "$fill" ] || { export V="" FILL="$fill"; run fill $((fill + 20)) 9000 >"$D/5"; cat "$D/fill/tx"; }
-cat "$D"/[1-5]
-! grep -q FAILED "$D"/[1-5]
+cat "$D"/[1-6]
+bad=0   # each must have said ok: a run that stopped before it said anything is no pass
+for t in whole lost gone cable port ${fill:+fill}; do grep -qx "ok $t" "$D"/[1-6] || { echo "FAILED: no ok from $t"; bad=1; }; done
+exit $bad
