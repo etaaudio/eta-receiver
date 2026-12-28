@@ -1094,7 +1094,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
         link[2] = Line::from(vec![
             Span::styled(format!("{:<12}", if paused { "paused" } else { "playing" }), Style::default().fg(Color::DarkGray)),
             Span::styled(format!("{}  ", sget(pl, "track")), Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("{}/{}   {}:{:02} / {}:{:02}", t("index"), t("count"), t("position_s") / 60, t("position_s") % 60,
+            Span::raw(format!("{}/{}   {}:{:02} / {}:{:02}", t("index") + !cfg!(target_os = "macos") as u64, t("count"), t("position_s") / 60, t("position_s") % 60,
                               t("duration_s") / 60, t("duration_s") % 60)),
         ]);
     }
@@ -1881,6 +1881,7 @@ mod tests {
             t.draw(|f| draw(f, &app)).unwrap();
             let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
             assert_eq!(s.contains("Playlist (2 tracks)"), !s.contains("buffer, last 30 s"));
+            assert!(s.contains(&format!("  {}/{count} ", i + 1)), "{s}");
             s.split_once('▶').map(|(_, r)| r.trim()[..14].to_string())
         };
         assert_eq!(shown(0, 2, "01 one.flac").as_deref(), Some("1  01 one.flac"));
