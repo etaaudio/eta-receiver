@@ -263,6 +263,14 @@ int main(void)
     refuses = false;
     puts("ok: a takeover the DAC refuses");
 
+    /* Another sender takes over with what this DAC can't play: the music goes on, and that sender is told why. */
+    play(1, gen, S16, 48000, 0);
+    a_second();
+    ask(2, 500, S16, 44100, TAKEOVER);
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT));
+    assert(!told(1, ETA_T_ERROR, ETA_ERR_TAKEN_OVER) && cfg().accepting && cfg().gen == gen);
+    puts("ok: a takeover that can't play ends nothing");
+
     /* Two senders with the same number: a new stream all the same. */
     play(1, 600, S16, 48000, 0);
     play(2, 600, S16, 48000, TAKEOVER);

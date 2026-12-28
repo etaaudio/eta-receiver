@@ -508,12 +508,34 @@ static void dac_lost(void)
     caps_to_all();
 }
 
-static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch)   /* false: once more when the stream before has ended */
+/* What is wrong with an OPEN: an ETA_ERR_* code and why, 0 if it can play, -1 if a required TLV is missing. */
+static int open_wrong(const eta_tlv_index *t, const rx_addr *src, const char **why)
 {
     if (!t->v[ETA_TAG_GENERATION] || t->n[ETA_TAG_GENERATION] != 2 || !t->v[ETA_TAG_FORMAT] || t->n[ETA_TAG_FORMAT] != 1 ||
         !t->v[ETA_TAG_RATE] || t->n[ETA_TAG_RATE] != 4 || !t->v[ETA_TAG_MAX_PACKET] || t->n[ETA_TAG_MAX_PACKET] != 2 ||
         !t->v[ETA_TAG_PACKETS_PER_CYCLE] || t->n[ETA_TAG_PACKETS_PER_CYCLE] != 1 || !t->v[ETA_TAG_CYCLE_US] ||
-        t->n[ETA_TAG_CYCLE_US] != 2) return true;   /* missing required TLV: drop */
+        t->n[ETA_TAG_CYCLE_US] != 2) return -1;
+    eta_format f = (eta_format)t->v[ETA_TAG_FORMAT][0];
+    uint32_t rate = eta_get32(t->v[ETA_TAG_RATE]), mp = eta_get16(t->v[ETA_TAG_MAX_PACKET]);
+    uint32_t ppc = t->v[ETA_TAG_PACKETS_PER_CYCLE][0], cyc = eta_get16(t->v[ETA_TAG_CYCLE_US]);
+    if (h.st == NO_DAC) { *why = "no DAC"; return ETA_ERR_NO_DAC; }
+    bool listed = false;
+    for (uint32_t i = 0; i < h.caps.n; i++) listed |= h.caps.e[i].format == f && h.caps.e[i].rate == rate;
+    if (!listed || !eta_bytes_per_frame(f)) { *why = "format/rate not in CAPS"; return ETA_ERR_UNSUPPORTED_FORMAT; }
+    if (mp > net_max_packet(&rx.net, src) || mp <= (uint32_t)ETA_AUDIO_HDR + eta_bytes_per_frame(f) ||
+        !eta_cycle_ok(cyc) ||   /* SPEC 1.6: the sender's cycle, 125..4000 us */
+        ppc != eta_packets_per_cycle(rate, eta_bytes_per_frame(f), (uint16_t)(mp - ETA_AUDIO_HDR), cyc)) {
+        *why = "max_packet, packets_per_cycle or cycle";
+        return ETA_ERR_BAD_PACKET_SIZE;
+    }
+    return 0;
+}
+
+static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch)   /* false: once more when the stream before has ended */
+{
+    const char *why;
+    int e = open_wrong(t, src, &why);
+    if (e < 0) return true;   /* missing required TLV: drop */
     uint16_t gen = eta_get16(t->v[ETA_TAG_GENERATION]);
     eta_format f = (eta_format)t->v[ETA_TAG_FORMAT][0];
     uint32_t rate = eta_get32(t->v[ETA_TAG_RATE]), mp = eta_get16(t->v[ETA_TAG_MAX_PACKET]);
@@ -522,22 +544,13 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
     uint8_t g[2];
     eta_put16(g, gen);
     if (h.st == STREAMING && c.open && c.gen == gen) goto ok;   /* repeat: answer again, change nothing */
-    if (h.st == NO_DAC) { send_error(src, ETA_ERR_NO_DAC, "no DAC"); return true; }
-    bool listed = false;
-    for (uint32_t i = 0; i < h.caps.n; i++) listed |= h.caps.e[i].format == f && h.caps.e[i].rate == rate;
-    if (!listed || !eta_bytes_per_frame(f)) { send_error(src, ETA_ERR_UNSUPPORTED_FORMAT, "format/rate not in CAPS"); return true; }
-    if (mp > net_max_packet(&rx.net, src) || mp <= (uint32_t)ETA_AUDIO_HDR + eta_bytes_per_frame(f) ||
-        !eta_cycle_ok(cyc) ||   /* SPEC 1.6: the sender's cycle, 125..4000 us */
-        ppc != eta_packets_per_cycle(rate, eta_bytes_per_frame(f), (uint16_t)(mp - ETA_AUDIO_HDR), cyc)) {
-        send_error(src, ETA_ERR_BAD_PACKET_SIZE, "max_packet, packets_per_cycle or cycle");
-        return true;
-    }
+    if (e) { send_error(src, (uint16_t)e, why); return true; }
     if (song_on()) {
         if (c.accepting) end_stream_idle();
         return false;
     }
     if (!let_go()) return false;
-    int e = rx.sink->open(0, f, rate);
+    e = rx.sink->open(0, f, rate);
     if (!e) h.dac_open = true;   /* else the DACs beside it may still be open: released with the rest */
     if (e) {
         send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format");
@@ -659,6 +672,12 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         if (h.st == STREAMING && !active) {   /* one stream at a time */
             if (!t.v[ETA_TAG_TAKEOVER] || pi < 0) {   /* the first sender to play keeps the DAC */
                 send_error(src, ETA_ERR_BUSY, "playing from another sender");
+                break;
+            }
+            const char *why;
+            int e = open_wrong(&t, src, &why);
+            if (e) {   /* it can't play here: no reason to end the other's stream */
+                if (e > 0) send_error(src, (uint16_t)e, why);
                 break;
             }
             /* SPEC 1.7: newest audio wins. End the stream as if its sender had sent CLOSE, and say why. */
