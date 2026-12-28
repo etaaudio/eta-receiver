@@ -14,5 +14,8 @@ if [ "$(uname)" = Linux ]; then   # usbfs, ALSA's headers
     $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c tests/test_usb_out.c -o "$OUT/test_usb_out"; T="$T usb_out"
     $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c tests/test_alsa_out.c -o "$OUT/test_alsa_out"; T="$T alsa_out"
     $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c linux/eta-rx/ring.c linux/eta-rx/ahead.c tests/test_ahead.c -o "$OUT/test_ahead"; T="$T ahead"
+    R=linux/eta-rx
+    $CC -D_GNU_SOURCE $C/eta_proto.c $C/eta_format.c $C/eta_histo.c $C/eta_conf.c $C/eta_testsignal.c $C/eta_timeline.c $C/eta_sync.c \
+        $R/ring.c $R/ahead.c $R/peers.c $R/helper.c $R/poll.c $R/verify.c tests/test_open.c -o "$OUT/test_open" -lpthread; T="$T open"
 fi
 for t in $T; do echo "== $t"; "$OUT/test_$t"; done

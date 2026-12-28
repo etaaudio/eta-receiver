@@ -1,0 +1,308 @@
+/* The receiver itself (helper.c, poll.c, alsa_out.c, ahead.c, both threads) with pretend DACs and no network: what an OPEN does to the
+ * stream that is open. The DACs' memory is as large as their buffer: AddressSanitizer sees a sample too many. SPDX-License-Identifier: MIT */
+#define PRETEND_ALSA_ONLY
+#include "test_alsa_out.c"
+#include "eta_timeline.h"
+#include <sys/wait.h>
+#include <time.h>
+
+#define MS 1000000ull
+/* Waits until it is so. 10 s is for a busy machine: only a fault takes that long. */
+#define UNTIL(x) do { for (int i_ = 0; !(x); i_++) { if (i_ == 20000) { fprintf(stderr, "test_open.c:%d: never: %s\n", __LINE__, #x); abort(); } usleep(500); } } while (0)
+
+struct rx rx = { .cfg_mu = PTHREAD_MUTEX_INITIALIZER, .snap_mu = PTHREAD_MUTEX_INITIALIZER };
+static _Atomic uint64_t later;   /* the clock is this far ahead (a_second) */
+uint64_t rx_mono(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec + later;
+}
+
+static rx_cfg cfg(void) { pthread_mutex_lock(&rx.cfg_mu); rx_cfg c = rx.cfg; pthread_mutex_unlock(&rx.cfg_mu); return c; }
+static rx_snap snap(void) { pthread_mutex_lock(&rx.snap_mu); rx_snap s = rx.snap; pthread_mutex_unlock(&rx.snap_mu); return s; }
+
+/* ---- the network: what the senders ask goes in, one sender's sound with it, and what the receiver answers comes out ---- */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { rx_addr a; size_t len; uint8_t b[256]; } in[16];
+static unsigned in_h, in_t;
+static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos; } plays;   /* who = 0: nobody */
+static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender */
+static _Atomic bool stuck;       /* the polling thread stops where it has handed on an OPEN */
+static _Atomic bool early;       /* an OPEN_OK came before the polling thread takes that sender's sound */
+
+static rx_addr addr(int who) { return (rx_addr){ .mac = { 2, 0, 0, 0, 0, (uint8_t)who } }; }
+void net_drop_admin(void) { }
+void net_release(net_t *n, net_pkt *k) { (void)n; while (stuck && k->data[3] == ETA_T_OPEN) usleep(200); }
+void net_wait(net_t *n, uint64_t until) { (void)n; (void)until; usleep(100); }
+uint32_t net_max_packet(const net_t *n, const rx_addr *a) { (void)n; (void)a; return 1500; }
+int net_next(net_t *n, net_pkt *k)
+{
+    (void)n;
+    static uint8_t b[1500];
+    int any = 1;
+    pthread_mutex_lock(&mu);
+    if (in_t != in_h) {
+        *k = (net_pkt){ .data = in[in_t % 16].b, .len = (uint32_t)in[in_t % 16].len, .src = in[in_t % 16].a, .ts_ns = rx_mono() };
+        in_t++;
+    } else if (plays.who && plays.pos < rx.snap.committed + plays.lead) {   /* the polling thread's own: no lock */
+        eta_audio_hdr h = { .generation = plays.gen, .pos = plays.pos, .seq = plays.seq++, .flags = ETA_F_CYCLE_START };
+        h.frames = (uint16_t)((sizeof b - ETA_AUDIO_HDR) / plays.bpf);
+        eta_audio_hdr_write(b, &h);
+        memset(b + ETA_AUDIO_HDR, plays.tone, sizeof b - ETA_AUDIO_HDR);
+        *k = (net_pkt){ .data = b, .len = ETA_AUDIO_HDR + h.frames * plays.bpf, .src = addr(plays.who), .ts_ns = rx_mono() };
+        plays.pos += h.frames;
+    } else any = 0;
+    pthread_mutex_unlock(&mu);
+    return any;
+}
+int net_send(net_t *n, const rx_addr *dst, const uint8_t *b, size_t len)
+{
+    (void)n;
+    eta_tlv_index t;
+    assert(eta_tlv_index_build(b, len, &t) >= 0);
+    if (b[3] == ETA_T_OPEN_OK && snap().cfg_seq != cfg().seq) early = true;
+    int tag = b[3] == ETA_T_ERROR ? ETA_TAG_ERROR_CODE : b[3] == ETA_T_OPEN_OK ? ETA_TAG_GENERATION : 0;
+    pthread_mutex_lock(&mu);
+    said[dst->mac[5]][b[3]].any = true;
+    said[dst->mac[5]][b[3]].code = tag ? eta_get16(t.v[tag]) : 0;
+    pthread_mutex_unlock(&mu);
+    return 0;
+}
+static bool told(int who, uint8_t type, uint16_t code)   /* since the last forget() */
+{
+    pthread_mutex_lock(&mu);
+    bool yes = said[who][type].any && said[who][type].code == code;
+    pthread_mutex_unlock(&mu);
+    return yes;
+}
+static void forget(void) { pthread_mutex_lock(&mu); memset(said, 0, sizeof said); pthread_mutex_unlock(&mu); }
+
+/* ---- what helper.c wants besides ---- */
+const sink_ops sim_sink, usb_sink;
+bool usb_held(rx_output *o) { (void)o; return false; }
+bool usb_lost(void) { return false; }
+uint32_t usb_bad(void) { return 0; }
+double sim_played(int d, uint64_t *r, uint64_t *w) { (void)d; *r = *w = 0; return 0; }
+void dnssd_announce(const char *n, const char *i, const uint8_t id[ETA_DEVID_LEN], bool u, bool r) { (void)n; (void)i; (void)id; (void)u; (void)r; }
+void dnssd_poll(void) { }
+void dnssd_stop(void) { }
+int status_open(const char *p) { (void)p; return 0; }
+static const char *_Atomic command;   /* for the status socket */
+static _Atomic unsigned turns;        /* of the helper's loop */
+void status_serve(int (*handle)(const char *, char *, size_t))
+{
+    static char o[1024];
+    if (command) { handle(command, o, sizeof o); command = NULL; }
+    turns++;
+}
+
+/* ---- the senders ---- */
+static uint8_t m[256];
+#define PUT(tag, p, n) eta_ctrl_add_tlv(m, sizeof m, (tag), (p), (uint8_t)(n))
+static void say(int who)
+{
+    int n = eta_ctrl_finish(m);
+    pthread_mutex_lock(&mu);
+    assert(n > 0 && in_h - in_t < 16);
+    in[in_h % 16].a = addr(who);
+    in[in_h % 16].len = (size_t)n;
+    memcpy(in[in_h++ % 16].b, m, (size_t)n);
+    pthread_mutex_unlock(&mu);
+}
+static void hello(int who)
+{
+    uint8_t v = ETA_VERSION, id[ETA_DEVID_LEN] = { (uint8_t)who };
+    eta_ctrl_begin(m, sizeof m, ETA_T_HELLO, (uint16_t)who);
+    PUT(ETA_TAG_VERSIONS, &v, 1); PUT(ETA_TAG_DEVICE_ID, id, sizeof id);
+    say(who);
+}
+enum { TAKEOVER = 1, SONG = 2 };
+static void ask(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
+{
+    uint8_t g[2], ra[4], mp[2], cy[2], af[4], ff = (uint8_t)f, ppc = (uint8_t)eta_packets_per_cycle(rate, eta_bytes_per_frame(f), 1500 - ETA_AUDIO_HDR, 1000);
+    eta_put16(g, gen); eta_put32(ra, rate); eta_put16(mp, 1500); eta_put16(cy, 1000); eta_put32(af, 10 * rate);
+    eta_ctrl_begin(m, sizeof m, ETA_T_OPEN, (uint16_t)who);
+    PUT(ETA_TAG_GENERATION, g, 2); PUT(ETA_TAG_FORMAT, &ff, 1); PUT(ETA_TAG_RATE, ra, 4); PUT(ETA_TAG_MAX_PACKET, mp, 2);
+    PUT(ETA_TAG_PACKETS_PER_CYCLE, &ppc, 1); PUT(ETA_TAG_CYCLE_US, cy, 2);
+    if (how & TAKEOVER) PUT(ETA_TAG_TAKEOVER, "", 0);
+    if (how & SONG) PUT(ETA_TAG_AHEAD_FRAMES, af, 4);
+    say(who);
+}
+static void follow(int who, uint16_t gen)   /* SYNC: another receiver leads */
+{
+    uint8_t g[2], lag[4];
+    eta_put16(g, gen); eta_put32(lag, 60 * MS);
+    eta_ctrl_begin(m, sizeof m, ETA_T_SYNC, (uint16_t)who);
+    PUT(ETA_TAG_GENERATION, g, 2); PUT(ETA_TAG_TARGET_LAG, lag, 4);
+    say(who);
+}
+static bool hear(uint8_t tone) { for (int d = 0; d < rx.ndev; d++) if (heard[d] != tone) return false; return true; }
+
+/* After its OPEN_OK: that sender's sound, until another's. Every DAC plays it, from its first frame on. */
+static void sound(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
+{
+    static uint8_t tone;
+    if (!++tone) tone++;
+    for (int i = 1; !told(who, ETA_T_OPEN_OK, gen); i++) {
+        assert(i < 20000);
+        if (i % 400 == 0) ask(who, gen, f, rate, how);   /* T_OPEN */
+        usleep(500);
+    }
+    pthread_mutex_lock(&mu);
+    plays = (__typeof__(plays)){ .who = who, .gen = gen, .bpf = eta_bytes_per_frame(f), .lead = how & SONG ? rate : rate / 10, .tone = tone };
+    pthread_mutex_unlock(&mu);
+    UNTIL(hear(tone));
+    rx_snap s = snap();
+    assert(!s.counters[C_GAPS] && !s.counters[C_LATE] && !s.counters[C_UNDERRUN] && !cfg().ahead == !(how & SONG));
+}
+static void play(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
+{
+    forget();
+    ask(who, gen, f, rate, how);
+    sound(who, gen, f, rate, how);
+}
+static void a_second(void)   /* goes by while the sound plays on: each sender may be told an ERROR again (SPEC 7.3) */
+{
+    later += 1001 * MS;
+    uint64_t t = rx_mono();
+    UNTIL(snap().last_audio_ns >= t);
+}
+
+static char dir[] = "/tmp/eta-open-XXXXXX";
+static volatile int stop_;
+static pthread_t threads[2];
+static void *helper(void *x) { (void)x; helper_run("test", dir, 0, "", &stop_); return NULL; }
+static void begin(int dacs)
+{
+    rx.ndev = dacs;
+    stop_ = 0;
+    atomic_store(&rx.quit, false);
+    pthread_create(&threads[0], NULL, helper, NULL);
+    pthread_create(&threads[1], NULL, poll_main, NULL);
+}
+static void end(void)
+{
+    stop_ = 1;
+    pthread_join(threads[0], NULL);
+    atomic_store(&rx.quit, true);
+    pthread_join(threads[1], NULL);
+}
+
+int main(void)
+{
+    const eta_format S16 = ETA_FMT_S16_LE, S32 = ETA_FMT_S32_LE;
+    uint16_t gen = 10;
+    wide = true;
+    strcpy(rx.dev[0], "hw:0");
+    strcpy(rx.dev[1], "hw:1");
+    rx.pair_all = true;
+    rx.sink = &alsa_sink;
+    atomic_store(&rx.buffer_us, 50000);
+    assert(mkdtemp(dir));
+    int how;
+    if (fork()) {   /* also after a failure, nothing stays behind */
+        char f[64];
+        wait(&how);
+        snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
+        return rmdir(dir) || how;
+    }
+    assert(!ring_alloc(&rx.ring));
+    ahead_alloc();
+    begin(2);
+    for (int who = 3; who; who--) { hello(who); UNTIL(told(who, ETA_T_CAPS, 0)); }
+
+    /* A new song in a smaller format, and the CLOSE of the one before was lost: its frames are too large for the DACs as they are now. */
+    for (int i = 0; i < 5; i++) {
+        play(1, gen++, S32, 96000, 0);
+        play(1, gen++, S16, 48000, 0);
+    }
+    puts("ok: a new format without a CLOSE");
+
+    /* The same while this receiver follows another one: only for that stream (SPEC 10.3). */
+    play(1, gen, S16, 48000, 0);
+    follow(1, gen++);
+    UNTIL(cfg().has_target);
+    play(1, gen++, S16, 48000, 0);
+    assert(!cfg().has_target);
+    puts("ok: a new stream follows nobody yet");
+
+    /* The DAC refuses what it lists: that ends the stream, and says so (SPEC 12.2 knows no STREAMING without a DAC). */
+    refuses = true;
+    uint64_t since = rx_mono();
+    ask(1, gen++, S32, 96000, 0);
+    UNTIL(told(1, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT));
+    assert(!cfg().accepting);
+    refuses = false;
+    forget();
+    ask(1, gen++, S16, 44100, 0);
+    hello(1);
+    UNTIL(told(1, ETA_T_CAPS, 0));
+    assert(!told(1, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT) || rx_mono() - since >= 1000 * MS);   /* one ERROR a second */
+    later += 5001 * MS;
+    UNTIL(opened == closed);   /* hog = off: other programs may have every DAC now, the one beside it too */
+    puts("ok: a format the DAC refuses");
+
+    /* A sender that isn't let in asks every second: the others get their answers all the same. */
+    play(1, gen++, S16, 48000, 0);
+    a_second();
+    command = "unpair 03000000000000000000000000000000";
+    UNTIL(!command);
+    hello(3);
+    ask(2, 501, S16, 48000, 0);
+    UNTIL(told(3, ETA_T_ERROR, ETA_ERR_NOT_PAIRED));
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_BUSY));
+    puts("ok: an ERROR to one sender holds back no other's");
+
+    /* Only the DAC itself refuses: known when the stream before has let go of it. Both are told, at once. */
+    a_second();
+    refuses = true;
+    ask(2, 502, S32, 96000, TAKEOVER);
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT));
+    assert(told(1, ETA_T_ERROR, ETA_ERR_TAKEN_OVER) && !cfg().accepting);
+    refuses = false;
+    puts("ok: a takeover the DAC refuses");
+
+    /* Another sender takes over with what this DAC can't play: the music goes on, and that sender is told why. */
+    play(1, gen, S16, 48000, 0);
+    a_second();
+    ask(2, 500, S16, 44100, TAKEOVER);
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT));
+    assert(!told(1, ETA_T_ERROR, ETA_ERR_TAKEN_OVER) && cfg().accepting && cfg().gen == gen);
+    puts("ok: a takeover that can't play ends nothing");
+
+    /* Two senders with the same number: a new stream all the same. */
+    play(1, 600, S16, 48000, 0);
+    play(2, 600, S16, 48000, TAKEOVER);
+    puts("ok: the same number from another sender");
+
+    /* The polling thread is held up: the DACs stay as they are until it is back, and the helper goes on with the rest. */
+    forget();
+    stuck = true;
+    int n = opened;
+    ask(2, 601, S32, 96000, 0);
+    UNTIL(!cfg().accepting);
+    unsigned t = turns;
+    UNTIL(turns - t >= 20);
+    assert(opened == n && !told(2, ETA_T_OPEN_OK, 601));
+    stuck = false;
+    sound(2, 601, S32, 96000, 0);
+    assert(!early);
+    puts("ok: an OPEN waits for the polling thread, and so does its OPEN_OK");
+    end();
+
+    /* Songs sent ahead, to one DAC: the next stream starts when the last 5 ms have been played (SPEC 10.4). */
+    begin(1);
+    play(1, 700, S16, 48000, SONG);
+    play(1, 701, S32, 96000, 0);
+    play(1, 702, S32, 96000, SONG);
+    play(1, 703, S16, 48000, SONG);
+    play(2, 703, S32, 96000, SONG | TAKEOVER);
+    end();
+    puts("ok: after a song sent ahead");
+
+    for (int d = 0; d < 2; d++) alsa_sink.close(d);
+    assert(opened == closed);
+    return 0;
+}

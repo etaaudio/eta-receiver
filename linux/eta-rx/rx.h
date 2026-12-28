@@ -57,6 +57,7 @@ typedef struct {
     bool has_host;                /* revision 1.8: its HELLO carried HOST_ID, the computer it runs on (SPEC 11.3) */
     uint8_t host[ETA_DEVID_LEN];
     char name[64];
+    uint64_t told;                /* when it last got an ERROR: at most one a second to each (SPEC 7.3) */
 } rx_peer;
 typedef struct { rx_peer p[RX_MAX_PEERS]; int n; } rx_peers;
 
