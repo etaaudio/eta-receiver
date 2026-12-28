@@ -44,7 +44,8 @@ static struct {
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
     uint8_t out[RX_MAX_PEERS][ETA_DEVID_LEN];   /* kept_out: the last ones unpaired */
     int n_out;
-    uint64_t start_ns, next_status, last_error, verify_done_at, rate_t, next_dac_try, next_outputs;
+    uint64_t start_ns, next_status, verify_done_at, rate_t, next_dac_try, next_outputs;
+    uint64_t told;                  /* the last ERROR to any sender that isn't paired */
     bool dac_open;                  /* the sink holds the DAC: from OPEN until DAC_RELEASE_NS after the stream */
     uint64_t idle_at;               /* when the last stream ended */
     uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
@@ -294,12 +295,19 @@ static void send_caps(const rx_addr *dst)
     send_to(dst);
 }
 
-/* At most one ERROR per second (SPEC 7.3). */
+/* When this sender got its last ERROR. All that aren't paired share one: any number of them may ask. */
+static uint64_t *told(const rx_addr *a)
+{
+    int i = rx_peers_by_addr(&h.pt, a);
+    return i < 0 ? &h.told : &h.pt.p[i].told;
+}
+
+/* At most one ERROR per second to each (SPEC 7.3). */
 static void send_error(const rx_addr *dst, uint16_t code, const char *text)
 {
-    uint64_t now = rx_mono();
-    if (h.last_error && now - h.last_error < 1000 * MS) return;
-    h.last_error = now;
+    uint64_t now = rx_mono(), *last = told(dst);
+    if (*last && now - *last < 1000 * MS) return;
+    *last = now;
     uint8_t c[2], v = ETA_VERSION;
     eta_put16(c, code);
     eta_ctrl_begin(out, sizeof out, ETA_T_ERROR, h.epoch);
@@ -658,7 +666,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             set_cfg(true, false, c.gen, c.fmt, c.rate);
             go(IDLE);
             rx_addr old = h.peer;
-            h.last_error = 0;   /* not rate-limited away behind a BUSY */
+            *told(&old) = 0;   /* not rate-limited away: it would go on sending */
             send_error(&old, ETA_ERR_TAKEN_OVER, "another sender started playing");
             fprintf(stderr, "eta-rx: %s took over from %s\n", h.pt.p[pi].name[0] ? h.pt.p[pi].name : "a sender", h.peer_name[0] ? h.peer_name : "the other sender");
         }

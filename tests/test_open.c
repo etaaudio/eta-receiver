@@ -11,7 +11,7 @@
 #define UNTIL(x) do { for (int i_ = 0; !(x); i_++) { if (i_ == 20000) { fprintf(stderr, "test_open.c:%d: never: %s\n", __LINE__, #x); abort(); } usleep(500); } } while (0)
 
 struct rx rx = { .cfg_mu = PTHREAD_MUTEX_INITIALIZER, .snap_mu = PTHREAD_MUTEX_INITIALIZER };
-static _Atomic uint64_t later;   /* the clock is this far ahead */
+static _Atomic uint64_t later;   /* the clock is this far ahead (a_second) */
 uint64_t rx_mono(void)
 {
     struct timespec t;
@@ -86,10 +86,12 @@ void dnssd_announce(const char *n, const char *i, const uint8_t id[ETA_DEVID_LEN
 void dnssd_poll(void) { }
 void dnssd_stop(void) { }
 int status_open(const char *p) { (void)p; return 0; }
+static const char *_Atomic command;   /* for the status socket */
 static _Atomic unsigned turns;        /* of the helper's loop */
 void status_serve(int (*handle)(const char *, char *, size_t))
 {
-    (void)handle;
+    static char o[1024];
+    if (command) { handle(command, o, sizeof o); command = NULL; }
     turns++;
 }
 
@@ -159,6 +161,13 @@ static void play(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
     ask(who, gen, f, rate, how);
     sound(who, gen, f, rate, how);
 }
+static void a_second(void)   /* goes by while the sound plays on: each sender may be told an ERROR again (SPEC 7.3) */
+{
+    later += 1001 * MS;
+    uint64_t t = rx_mono();
+    UNTIL(snap().last_audio_ns >= t);
+}
+
 static char dir[] = "/tmp/eta-open-XXXXXX";
 static volatile int stop_;
 static pthread_t threads[2];
@@ -233,6 +242,26 @@ int main(void)
     later += 5001 * MS;
     UNTIL(opened == closed);   /* hog = off: other programs may have every DAC now, the one beside it too */
     puts("ok: a format the DAC refuses");
+
+    /* A sender that isn't let in asks every second: the others get their answers all the same. */
+    play(1, gen++, S16, 48000, 0);
+    a_second();
+    command = "unpair 03000000000000000000000000000000";
+    UNTIL(!command);
+    hello(3);
+    ask(2, 501, S16, 48000, 0);
+    UNTIL(told(3, ETA_T_ERROR, ETA_ERR_NOT_PAIRED));
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_BUSY));
+    puts("ok: an ERROR to one sender holds back no other's");
+
+    /* Only the DAC itself refuses: known when the stream before has let go of it. Both are told, at once. */
+    a_second();
+    refuses = true;
+    ask(2, 502, S32, 96000, TAKEOVER);
+    UNTIL(told(2, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT));
+    assert(told(1, ETA_T_ERROR, ETA_ERR_TAKEN_OVER) && !cfg().accepting);
+    refuses = false;
+    puts("ok: a takeover the DAC refuses");
 
     /* Two senders with the same number: a new stream all the same. */
     play(1, 600, S16, 48000, 0);
