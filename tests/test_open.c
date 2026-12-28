@@ -88,6 +88,8 @@ double sim_played(int d, uint64_t *r, uint64_t *w) { (void)d; *r = *w = 0; retur
 void dnssd_announce(const char *n, const char *i, const uint8_t id[ETA_DEVID_LEN], bool u, bool r) { (void)n; (void)i; (void)id; (void)u; (void)r; }
 void dnssd_poll(void) { }
 void dnssd_stop(void) { }
+static _Atomic unsigned port = 5;     /* the network port's number */
+unsigned if_nametoindex(const char *n) { (void)n; return port; }
 int status_open(const char *p) { (void)p; return 0; }
 static const char *_Atomic command;   /* for the status socket */
 static _Atomic unsigned turns;        /* of the helper's loop */
@@ -182,10 +184,13 @@ static void silence(void)   /* its sound just stops: the stream ends after T_IDL
 static char dir[] = "/tmp/eta-open-XXXXXX";
 static volatile int stop_;
 static pthread_t threads[2];
-static void *helper(void *x) { (void)x; helper_run("test", dir, 0, "", &stop_); return NULL; }
+static _Atomic bool ended;
+static void *helper(void *x) { (void)x; helper_run("test", dir, 0, "", &stop_); ended = true; return NULL; }
 static void begin(int dacs)
 {
     rx.ndev = dacs;
+    rx.net.ifindex = (int)port;
+    ended = false;
     stop_ = 0;
     atomic_store(&rx.quit, false);
     pthread_create(&threads[0], NULL, helper, NULL);
@@ -363,6 +368,25 @@ int main(void)
     puts("ok: another DAC in its place");
 
     end();
+
+    /* A USB network adapter out and in again: a new port to Linux. The receiver ends, for its service to start it on that one, but only
+     * once the port is there and the music that has arrived has played. */
+    card = 1;
+    begin(1);
+    play(1, gen++, S16, 48000, 0);
+    for (int gone = 0; gone < 2; gone++) {
+        port = gone ? 0 : 9;
+        if (gone) silence();
+        later += 1001 * MS;
+        t = turns;
+        UNTIL(turns - t >= 3 || ended);
+        assert(!ended);
+    }
+    port = 9;
+    later += 1001 * MS;
+    UNTIL(ended);
+    end();
+    puts("ok: a network port that is back as another one");
 
     for (int d = 0; d < 2; d++) alsa_sink.close(d);
     assert(opened == closed);

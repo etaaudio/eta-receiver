@@ -7,6 +7,7 @@
 #include "eta_conf.h"
 #include "eta_timeline.h"
 #include <errno.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,7 @@ static struct {
     uint32_t s_max_packet, s_ppc, s_cycle_us;   /* the stream's */
     uint8_t out[RX_MAX_PEERS][ETA_DEVID_LEN];   /* kept_out: the last ones unpaired */
     int n_out;
-    uint64_t start_ns, next_status, verify_done_at, rate_t, next_dac_try, next_outputs;
+    uint64_t start_ns, next_status, verify_done_at, rate_t, next_dac_try, next_outputs, next_port;
     uint64_t told;                  /* the last ERROR to any sender that isn't paired */
     bool dac_open;                  /* the sink holds the DAC: from OPEN until DAC_RELEASE_NS after the stream */
     uint64_t idle_at;               /* when the last stream ended */
@@ -1338,6 +1339,14 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                 if (!h.caps.n && h.st == IDLE) dac_lost(); else caps_to_all();   /* SPEC 12.2: IDLE + DAC lost -> NO_DAC */
             }
             h.outputs_hash = x;
+        }
+        if (now >= h.next_port) {   /* a USB network adapter that is back is a new port, and the sockets are the old one's */
+            h.next_port = now + 1000 * MS;
+            unsigned port = if_nametoindex(rx.ifname);
+            if (port && port != (unsigned)rx.net.ifindex && h.st != STREAMING) {   /* songs sent ahead play to their end first */
+                fprintf(stderr, "eta-rx: %s is a new port: starting again\n", rx.ifname);   /* the service does that, with eta-tune */
+                break;
+            }
         }
         status_serve(handle_cmd);
         if (rx.dnssd) dnssd_announce(h.name, rx.ifname, h.devid, rx.net.udp_fd >= 0, true);   /* re-registers only on a change or after an error */
