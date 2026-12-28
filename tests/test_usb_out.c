@@ -262,6 +262,12 @@ static void whole_dac(void)
     given_back = 0;
     assert((usb_sink.open)(0, ETA_FMT_S32_LE, 96000) == ETA_ERR_NO_DAC && given_back == 2 && !taken());
 
+    /* unplugged before the first song: the helper sees that itself */
+    PLUG(AS(1, 4, 32, 200));
+    assert(taken() && !usb_lost());
+    unplugged = true;
+    assert(usb_lost());
+
     /* unplugged is not a failure: taken again when it is back */
     PLUG(AS(1, 4, 32, 200));
     assert(taken() && !(usb_sink.open)(0, ETA_FMT_S32_LE, 48000));

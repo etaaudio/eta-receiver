@@ -57,6 +57,7 @@ typedef struct {
     bool has_host;                /* revision 1.8: its HELLO carried HOST_ID, the computer it runs on (SPEC 11.3) */
     uint8_t host[ETA_DEVID_LEN];
     char name[64];
+    uint64_t told;                /* when it last got an ERROR: at most one a second to each (SPEC 7.3) */
 } rx_peer;
 typedef struct { rx_peer p[RX_MAX_PEERS]; int n; } rx_peers;
 
@@ -161,7 +162,7 @@ double sim_played(int d, uint64_t *raw_ns, uint64_t *written);
  * replugging ("hw:CARD=E2,DEV=0"), unlike card numbers. */
 typedef struct { char id[48]; char name[80]; int card; } rx_output;
 int alsa_outputs(rx_output *out, int max);
-bool alsa_lost(void);          /* the leader DAC was unplugged while ALSA played it: close it, look for it again (dac_lost) */
+bool alsa_lost(int d);         /* DAC d was unplugged while ALSA played it: close it; the leader: look for it again (dac_lost) */
 bool usb_held(rx_output *o);   /* usb_out.c: ETA drives the DAC itself; o (may be NULL): which */
 bool usb_lost(void);           /* the DAC ETA holds takes no more sound: let go of it (dac_lost) */
 uint32_t usb_bad(void);        /* packets the USB controller or DAC reported as failed */

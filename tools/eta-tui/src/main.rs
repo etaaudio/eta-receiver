@@ -260,7 +260,7 @@ fn in_use(items: &[Value]) -> Vec<String> {
 /// The pairing popup (both roles): `peers` refreshed about once a second.
 struct Pairing {
     peers: Result<Value, String>,
-    sel: usize,
+    sel: String, // the marked device's id, as the list changes its order all the time; "": none yet
     confirm: Option<String>, // id of a `refused` device awaiting y/n
     unpair_one: Option<String>, // receiver: id of a paired sender awaiting y/n to unpair just it
     last: Instant,
@@ -271,6 +271,7 @@ const PAIR_NOTE: &str = "ids are device IDs (an address for older devices); with
 struct App {
     socket: String,
     status: Result<Value, String>,
+    was_sender: bool,             // the role in the last reply: it holds while none comes, as when the service starts again
     track: PlayTrack,
     started: Instant,
     level: VecDeque<u64>, // buffered / level ms x 10
@@ -321,10 +322,11 @@ impl App {
     }
 
     fn sender(&self) -> bool {
-        matches!(&self.status, Ok(v) if v.get("role").and_then(Value::as_str) == Some("sender"))
+        self.status.as_ref().map_or(self.was_sender, |v| v.get("role").and_then(Value::as_str) == Some("sender"))
     }
 
     fn poll(&mut self) {
+        self.was_sender = self.sender();
         self.status = command(&self.socket, "status");
         if let Ok(v) = &self.status {
             let (c, key) = (if self.sender() { "rx" } else { "counters" }, (self.buffer_us().0, self.cycle_us()));
@@ -383,21 +385,38 @@ impl App {
         }
     }
 
+    /// On quitting: a default just chosen gets its cycle too, or the new buffer would stay with the old one. 5 s at most.
+    fn settle(&mut self) {
+        if self.want_cycle.is_none() { return; }
+        while self.want_cycle.is_some() {
+            std::thread::sleep(POLL);
+            self.poll();
+        }
+        if let Some((m, true)) = &self.msg { eprintln!("eta-tui: {m}"); }
+    }
+
     /// eta play is running (the sender's status has a player object).
     fn playing(&self) -> bool {
         self.status.as_ref().ok().and_then(|v| v.get("player")).is_some_and(|p| !p.is_null())
     }
 
+    /// The row that plays in the list this eta-tui sent. None: another program's list, as the count or the track's name says.
+    fn queue_row(&self, p: &Value) -> Option<usize> {
+        let row = (num(p, &["index"])? as usize).checked_sub(cfg!(target_os = "macos") as usize)?;   // etad counts from 1
+        let track = sget(p, "track");   // etad cuts a long one, maybe within a letter: "?"
+        let ours = num(p, &["count"])? as usize == self.queue.len() && self.queue.get(row)?.starts_with(track.trim_end_matches('?'));
+        ours.then_some(row)
+    }
+
     fn open_pairing(&mut self) {
-        self.pairing = Some(Pairing { peers: Err("loading".into()), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        self.pairing = Some(Pairing { peers: Err("loading".into()), sel: String::new(), confirm: None, unpair_one: None, last: Instant::now() });
         self.refresh_peers();
     }
 
     fn refresh_peers(&mut self) {
         let peers = command(&self.socket, "peers");
         if let Some(p) = &mut self.pairing {
-            let n = peers.as_ref().ok().map_or(0, |v| seen(v).len());
-            p.sel = p.sel.min(n.saturating_sub(1));
+            if p.sel.is_empty() { p.sel = peers.as_ref().ok().and_then(|v| seen(v).first().map(|it| sget(it, "id"))).unwrap_or_default(); }
             p.peers = peers;
             p.last = Instant::now();
         }
@@ -541,17 +560,18 @@ impl App {
                 return false;
             }
             let items: Vec<Value> = p.peers.as_ref().ok().map(seen).unwrap_or_default();
+            let at = items.iter().position(|it| sget(it, "id") == p.sel);   // None: it left the list, and nothing is marked
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.pairing = None,
-                KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(items.len().saturating_sub(1)),
+                KeyCode::Up | KeyCode::Char('k') => if let Some(it) = items.get(at.map_or(0, |i| i.saturating_sub(1))) { p.sel = sget(it, "id"); },
+                KeyCode::Down | KeyCode::Char('j') => if let Some(it) = items.get(at.map_or(0, |i| (i + 1).min(items.len() - 1))) { p.sel = sget(it, "id"); },
                 KeyCode::Char('u') => self.unpair_confirm = true,
                 KeyCode::Char('m') if auto.is_some() => {
                     let to = if auto == Some(true) { "off" } else { "on" };
                     self.run(&format!("autoswitch {to}"), &format!("moving to another receiver by itself: {to}"));
                 }
                 KeyCode::Enter => {
-                    if let Some(it) = items.get(p.sel) {
+                    if let Some(it) = at.map(|i| &items[i]) {
                         let id = sget(it, "id");
                         if sget(it, "status") == "refused" {
                             p.confirm = Some(id);
@@ -690,6 +710,7 @@ impl App {
         }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
+            _ if self.status.is_err() => {}   // not connected, as the screen says
             KeyCode::Char('i') if self.sender() => self.open_picker(),
             // eta play's controls (bit-perfect player), when it is playing
             KeyCode::Char(' ') if self.sender() && self.playing() => self.run("play toggle", "pause/resume"),
@@ -1073,7 +1094,7 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
         link[2] = Line::from(vec![
             Span::styled(format!("{:<12}", if paused { "paused" } else { "playing" }), Style::default().fg(Color::DarkGray)),
             Span::styled(format!("{}  ", sget(pl, "track")), Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("{}/{}   {}:{:02} / {}:{:02}", t("index"), t("count"), t("position_s") / 60, t("position_s") % 60,
+            Span::raw(format!("{}/{}   {}:{:02} / {}:{:02}", t("index") + !cfg!(target_os = "macos") as u64, t("count"), t("position_s") / 60, t("position_s") % 60,
                               t("duration_s") / 60, t("duration_s") % 60)),
         ]);
     }
@@ -1102,9 +1123,8 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     }
 
     let pl = get(v, &["player"]).filter(|p| !p.is_null());
-    let count = pl.and_then(|p| num(p, &["count"])).unwrap_or(0.0) as usize;
-    if let (Some(p), true) = (pl, count > 0 && count == app.queue.len()) {   // the list this eta-tui sent
-        draw_playlist(f, spark, &app.queue, num(p, &["index"]).unwrap_or(0.0) as usize, sget(p, "error"));
+    if let Some((p, row)) = pl.and_then(|p| Some((p, app.queue_row(p)?))) {
+        draw_playlist(f, spark, &app.queue, row, sget(p, "error"));
     } else {
         let b: Vec<u64> = app.level.iter().copied().collect();
         f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
@@ -1346,8 +1366,8 @@ fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {
             if items.is_empty() {
                 lines.push(Line::from(Span::styled(format!("(no {} heard in the last 60 s)", if app.sender() { "receivers" } else { "senders" }), gray)));
             }
-            for (i, it) in items.iter().enumerate() {
-                let sel = i == p.sel;
+            for it in &items {
+                let sel = sget(it, "id") == p.sel;
                 let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
                 let status = sget(it, "status");
                 let color = match status.as_str() { "paired" => Color::Green, "available" => Color::Yellow, "refused" => Color::Red, _ => Color::Gray };
@@ -1518,6 +1538,7 @@ fn main() -> std::io::Result<()> {
     let mut app = App {
         socket,
         status: Err("not polled yet".into()),
+        was_sender: false,
         track: PlayTrack::default(),
         started: Instant::now(),
         level: VecDeque::new(),
@@ -1600,6 +1621,7 @@ fn main() -> std::io::Result<()> {
         }
     })();
     ratatui::restore();
+    app.settle();
     result
 }
 
@@ -1663,7 +1685,7 @@ mod tests {
 
     fn blank() -> App {
         App {
-            socket: String::new(), status: Err(String::new()), track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
+            socket: String::new(), status: Err(String::new()), was_sender: false, track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
             cycle_pick: None, default_pick: None, want_cycle: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
         }
     }
@@ -1694,7 +1716,7 @@ mod tests {
     #[test]
     fn auto_switch_shows_when_the_sender_has_it() {
         let mut app = blank();
-        app.pairing = Some(Pairing { peers: Ok(serde_json::json!({})), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        app.pairing = Some(Pairing { peers: Ok(serde_json::json!({})), sel: String::new(), confirm: None, unpair_one: None, last: Instant::now() });
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         for (status, line) in [
             (serde_json::json!({ "role": "sender", "auto_switch": true }), Some("is gone: on ")),
@@ -1743,7 +1765,131 @@ mod tests {
         app.want_cycle = Some((50_000, 500, Instant::now() - Duration::from_secs(6)));   // the receiver never took it
         app.poll();
         assert!(app.want_cycle.is_none() && app.msg.as_ref().unwrap().1 && app.current_default() == Some(1));
+        app.set_default(0);
+        assert!(app.key(KeyCode::Char('q')) && app.want_cycle.is_some());   // quit at once
+        app.settle();
+        app.poll();
+        assert_eq!(app.current_default(), Some(0));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The receiver lists whoever it heard last first, each second anew: the mark stays with the device, not with the row.
+    #[test]
+    fn the_mark_stays_with_its_device() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("eta-tui-test-mark-{}.sock", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let l = UnixListener::bind(&path).unwrap();
+        let (list, said) = (std::sync::Arc::new(std::sync::Mutex::new("a b")), std::sync::Arc::new(std::sync::Mutex::new(String::new())));
+        let (li, sa) = (list.clone(), said.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                if line.starts_with("pair ") { sa.lock().unwrap().push_str(&line); }
+                let seen: Vec<Value> = li.lock().unwrap().split_whitespace().map(|id| serde_json::json!({ "id": id, "name": id, "status": "available" })).collect();
+                writeln!(s, "{}", serde_json::json!({ "ok": true, "seen": seen })).unwrap();
+            }
+        });
+        let mut app = blank();
+        app.socket = path.to_string_lossy().into();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut marked = |app: &App| {
+            t.draw(|f| draw_pairing(f, app, app.pairing.as_ref().unwrap())).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            s.split_once('▶').map(|(_, r)| r.trim()[..1].to_string())
+        };
+        app.open_pairing();
+        assert_eq!(marked(&app).as_deref(), Some("a"));
+        *list.lock().unwrap() = "b a";
+        app.refresh_peers();
+        assert_eq!(marked(&app).as_deref(), Some("a"));
+        app.key(KeyCode::Enter);
+        app.key(KeyCode::Up);
+        app.key(KeyCode::Enter);
+        assert_eq!(*said.lock().unwrap(), "pair a\npair b\n");
+        *list.lock().unwrap() = "a c";   // b left: its mark goes with it, and doesn't move to a device nobody chose
+        app.refresh_peers();
+        assert_eq!(marked(&app), None);
+        app.key(KeyCode::Enter);
+        assert_eq!(*said.lock().unwrap(), "pair a\npair b\n");
+        app.key(KeyCode::Down);
+        app.key(KeyCode::Down);
+        assert_eq!(marked(&app).as_deref(), Some("c"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Nothing answers while a sender's service starts again. What was opened before still goes to a sender, and no key does
+    /// anything until it is back.
+    #[test]
+    fn a_sender_that_starts_again_stays_one() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("eta-tui-test-again-{}.sock", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let l = UnixListener::bind(&path).unwrap();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sa = said.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                if line != "status\n" { sa.lock().unwrap().push_str(&line); }
+                writeln!(s, "{}", serde_json::json!({ "ok": true, "role": "sender", "buffer_ms": 20, "rx_outputs": [{ "id": "hw:1", "current": true }] })).unwrap();
+            }
+        });
+        let mut app = blank();
+        app.socket = path.to_string_lossy().into();
+        let away = |app: &mut App| {
+            let there = std::mem::replace(&mut app.socket, "/nowhere/eta.sock".into());
+            app.poll();
+            app.poll();
+            app.socket = there;   // back before the next poll
+            assert!(app.status.is_err());
+        };
+        app.poll();
+        for open in ['b', 'o'] {
+            app.key(KeyCode::Char(open));
+            away(&mut app);
+            app.key(KeyCode::Enter);
+        }
+        assert_eq!(*said.lock().unwrap(), "rx buffer 20\nrx output hw:1\n");
+        app.key(KeyCode::Char('u'));
+        away(&mut app);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(s.contains("Forget the paired receiver? The next receiver"), "{s}");
+        app.key(KeyCode::Char('n'));
+        for k in "sgfcdipobu".chars() { app.key(KeyCode::Char(k)); }
+        assert_eq!(*said.lock().unwrap(), "rx buffer 20\nrx output hw:1\n");
+        assert!(app.browser.is_none() && app.cycle_pick.is_none() && app.buffer_pick.is_none() && !app.unpair_confirm);
+        assert!(app.key(KeyCode::Char('q')));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Another program may play as many tracks as this eta-tui sent: its list isn't known, so none is shown.
+    #[test]
+    fn the_playlist_is_the_one_sent_from_here() {
+        let mut app = blank();
+        app.queue = vec!["01 one.flac".into(), "02 two.flac".into()];
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut shown = |i: usize, count: usize, track: &str| {
+            let index = i + cfg!(target_os = "macos") as usize;
+            app.status = Ok(serde_json::json!({ "role": "sender", "player": { "state": "playing", "track": track, "index": index, "count": count } }));
+            t.draw(|f| draw(f, &app)).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            assert_eq!(s.contains("Playlist (2 tracks)"), !s.contains("buffer, last 30 s"));
+            assert!(s.contains(&format!("  {}/{count} ", i + 1)), "{s}");
+            s.split_once('▶').map(|(_, r)| r.trim()[..14].to_string())
+        };
+        assert_eq!(shown(0, 2, "01 one.flac").as_deref(), Some("1  01 one.flac"));
+        assert_eq!(shown(1, 2, "02 two.flac").as_deref(), Some("2  02 two.flac"));
+        assert_eq!(shown(1, 2, "02 t?").as_deref(), Some("2  02 two.flac"));   // etad cuts a long name, maybe within a letter
+        assert_eq!(shown(0, 2, "Blue in Green.flac"), None);
+        assert_eq!(shown(1, 2, "01 one.flac"), None);
+        assert_eq!(shown(0, 3, "01 one.flac"), None);
     }
 
     #[test]

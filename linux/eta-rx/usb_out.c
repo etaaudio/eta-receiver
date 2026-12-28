@@ -465,6 +465,7 @@ bool usb_held(rx_output *o)   /* the DAC ETA holds: ALSA doesn't list it meanwhi
 bool usb_lost(void)   /* helper, all the time: the DAC failed while it played */
 {
     if (atomic_exchange(&u.odd_fb, false)) say("the DAC asks for a rate far from the one that plays: ignored");
+    if (u.direct && !atomic_load(&u.live)) reap(0);   /* taken, not played yet: the polling thread is kept out, so nobody else sees it go */
     return u.direct && u.dead;
 }
 

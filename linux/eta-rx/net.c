@@ -249,7 +249,9 @@ void net_wait(net_t *n, uint64_t until_ns)
     uint64_t d = until_ns - now;
     struct timespec t = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
     struct pollfd pfd[2] = { { .fd = n->fd, .events = POLLIN }, { .fd = n->udp_fd, .events = POLLIN } };
-    ppoll(pfd, n->udp_fd >= 0 ? 2 : 1, &t, NULL);
+    if (ppoll(pfd, n->udp_fd >= 0 ? 2 : 1, &t, NULL) <= 0) return;
+    for (int i = 0, e; i < 2; i++)   /* the port went down: until that is read, every wait ends at once and this thread takes a whole core */
+        if (pfd[i].revents & POLLERR) getsockopt(pfd[i].fd, SOL_SOCKET, SO_ERROR, &e, &(socklen_t){ sizeof e });
 }
 
 int net_send(net_t *n, const rx_addr *dst, const uint8_t *buf, size_t len)

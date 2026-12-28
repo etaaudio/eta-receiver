@@ -58,7 +58,8 @@ static void apply_cfg(void)
     if (new_stream) {   /* SPEC 12.2: drop buffered audio, start clean */
         ring_reset(&rx.ring, c.fmt, c.rate);
         for (int d = 0; d < rx.ndev; d++) rx.sink->reset(d);
-        p.running = false;
+        p.running = p.ran_dry = false;
+        p.trim_until = 0;
         for (int d = 1; d < RX_MAX_DACS; d++) {
             p.f[d].running = false;
             p.f[d].underruns = p.f[d].restarts = p.f[d].drops = p.f[d].repeats = 0;
