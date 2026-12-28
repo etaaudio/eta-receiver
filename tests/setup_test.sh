@@ -188,6 +188,20 @@ expect "firstboot adds the HAT overlay" '^dtoverlay=hifiberry-digi-pro$' "$T/f8/
 expect "firstboot reboots once" "would run: systemctl --no-block reboot"
 [ ! -e "$T/f8/root/etc/eta-rx.conf" ] && echo "ok: no config before the reboot" || { echo "FAIL: wrote a config before the reboot"; fails=$((fails + 1)); }
 
+# Still no card with the overlay in place: it doesn't reboot again and again, and a USB DAC plays.
+run f8 receiver --firstboot
+if echo "$OUT" | grep -q "would run: systemctl"; then echo "FAIL: firstboot reboots again"; fails=$((fails + 1)); else echo "ok: firstboot doesn't reboot twice"; fi
+[ "$(grep -c '^dtoverlay=' "$T/f8/root/boot/firmware/config.txt")" = 1 ] && echo "ok: the overlay is there once" || { echo "FAIL: overlay added again"; fails=$((fails + 1)); }
+card f8 0 DAC "USB-Audio - Some USB DAC" usb
+run f8 receiver --firstboot
+expect "firstboot picks a USB DAC beside a HAT that doesn't work" '^alsa_device = hw:CARD=DAC,DEV=0$' "$T/f8/root/etc/eta-rx.conf"
+
+machine f8b; port f8b eth0 wired 1 up   # the line can't be added: no reboot for nothing
+cp -r "$T/f7/proc" "$T/f8b/"; mkdir -p "$T/f8b/dt/hat"; printf 'Digi2 Pro\000' > "$T/f8b/dt/hat/product"
+mkdir -p "$T/f8b/root/boot/firmware/config.txt.bak/config.txt"; : > "$T/f8b/root/boot/firmware/config.txt"
+run f8b receiver --firstboot
+if echo "$OUT" | grep -q "would run: systemctl"; then echo "FAIL: reboots without the overlay"; fails=$((fails + 1)); else echo "ok: no reboot when the overlay can't be added"; fi
+
 machine f9; port f9 eth0 wired 1 up; card f9 0 sndrpihifiberry "RPi-simple - snd_rpi_hifiberry_digi"
 run f9 receiver --firstboot
 expect "firstboot picks an S/PDIF HAT" '^alsa_device = hw:CARD=sndrpihifiberry,DEV=0$' "$T/f9/root/etc/eta-rx.conf"

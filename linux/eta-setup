@@ -211,14 +211,18 @@ hat_check() {
     cfg=$ROOT/boot/firmware/config.txt
     [ -e "$cfg" ] || cfg=$ROOT/boot/config.txt
     warn "HAT $vendor $product is fitted, but Linux shows no sound card for it."
-    if [ -n "$overlay" ] && [ -e "$cfg" ]; then
+    if [ -n "$overlay" ] && grep -Eq "^[[:space:]]*dtoverlay=$overlay([,[:space:]]|\$)" "$cfg" 2>/dev/null; then   # another reboot changes nothing
+        note "dtoverlay=$overlay is in $cfg already: reboot if it is new, else use the line its maker gives"
+    elif [ -n "$overlay" ] && [ -e "$cfg" ]; then
         if [ "$FIRSTBOOT" = 1 ] || { [ "$INTERACTIVE" = 1 ] && yes_no "  Add dtoverlay=$overlay to $cfg (a reboot is needed)?" y; }; then
-            cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"
-            if [ "$FIRSTBOOT" = 1 ]; then
-                echo "eta-setup: added dtoverlay=$overlay; rebooting once"
-                run_cmd systemctl --no-block reboot
-            else ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."; fi
-            exit 0
+            if cp "$cfg" "$cfg.bak" && printf '\n# ETA: %s\ndtoverlay=%s\n' "$product" "$overlay" >> "$cfg"; then
+                if [ "$FIRSTBOOT" = 1 ]; then
+                    echo "eta-setup: added dtoverlay=$overlay; rebooting once"
+                    run_cmd systemctl --no-block reboot
+                else ok "added dtoverlay=$overlay (old file: $cfg.bak). Reboot, then run eta-setup again."; fi
+                exit 0
+            fi
+            warn "could not write $cfg"
         fi
         note "add the line dtoverlay=$overlay to $cfg, reboot, and run eta-setup again"
     else
