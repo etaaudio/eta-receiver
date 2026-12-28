@@ -45,4 +45,6 @@ run whole 15 8 >"$D/1" & run lost 15 8 0 0 50 >"$D/2" & run gone 18 9 1.5 3.5 >"
 wait
 [ -z "$fill" ] || { export V="" FILL="$fill"; run fill $((fill + 20)) 9000 >"$D/5"; cat "$D/fill/tx"; }
 cat "$D"/[1-6]
-! grep -q FAILED "$D"/[1-6]
+bad=0   # each must have said ok: a run that stopped before it said anything is no pass
+for t in whole lost gone cable port ${fill:+fill}; do grep -qx "ok $t" "$D"/[1-6] || { echo "FAILED: no ok from $t"; bad=1; }; done
+exit $bad
