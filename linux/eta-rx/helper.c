@@ -479,20 +479,26 @@ static void stop_stream(void)
     if (c.open) set_cfg(false, false, c.gen, c.fmt, c.rate);
 }
 
-/* The polling thread has the latest settings, and no song's last 5 ms still play. */
-static bool settled(void) { return !song_on() && get_snap().cfg_seq == get_cfg().seq; }
+static bool applied(void) { return get_snap().cfg_seq == get_cfg().seq; }   /* the polling thread has the latest settings */
+static bool settled(void) { return applied() && !song_on(); }   /* and no song's last 5 ms still play */
+
+/* Waits until it is so: for a cycle as a rule, 100 ms at most. */
+static bool wait_for(bool (*so)(void))
+{
+    for (int w = 0; w < 100 && !so(); w++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return so();
+}
 
 /* Ends the stream. True once the polling thread is out of it: it writes frames of the stream's size to the DACs, so only then may
- * they open in another format. That takes a cycle; 100 ms at most. */
+ * they open in another format. */
 static bool let_go(void)
 {
     if (!song_on()) stop_stream(); else if (h.st == STREAMING) end_stream_idle();
     if (h.st == STREAMING) go(IDLE);
-    for (int w = 0; w < 100 && !settled(); w++) {
-        struct timespec ts = { 0, 1000000 };
-        nanosleep(&ts, NULL);
-    }
-    return settled();
+    return wait_for(settled);
 }
 
 /* The DAC is gone, or another program on this machine (AirPlay, Roon...) has it (SPEC 12.2: DAC lost).
@@ -585,6 +591,7 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
     fprintf(stderr, "eta-rx: stream %u: format 0x%02x at %u Hz, max_packet %u, %u packets per %u us cycle\n", gen, f, rate, mp, ppc, cyc);
     go(STREAMING);
 ok:
+    if (!wait_for(applied)) return true;   /* SPEC 7.3: once its sound is accepted. The sender asks again */
     eta_ctrl_begin(out, sizeof out, ETA_T_OPEN_OK, h.epoch);
     ADD(ETA_TAG_GENERATION, g, 2);
     if ((c = get_cfg()).ahead) {

@@ -29,6 +29,7 @@ static unsigned in_h, in_t;
 static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos; } plays;   /* who = 0: nobody */
 static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender */
 static _Atomic bool stuck;       /* the polling thread stops where it has handed on an OPEN */
+static _Atomic bool early;       /* an OPEN_OK came before the polling thread takes that sender's sound */
 
 static rx_addr addr(int who) { return (rx_addr){ .mac = { 2, 0, 0, 0, 0, (uint8_t)who } }; }
 void net_drop_admin(void) { }
@@ -60,6 +61,7 @@ int net_send(net_t *n, const rx_addr *dst, const uint8_t *b, size_t len)
     (void)n;
     eta_tlv_index t;
     assert(eta_tlv_index_build(b, len, &t) >= 0);
+    if (b[3] == ETA_T_OPEN_OK && snap().cfg_seq != cfg().seq) early = true;
     int tag = b[3] == ETA_T_ERROR ? ETA_TAG_ERROR_CODE : b[3] == ETA_T_OPEN_OK ? ETA_TAG_GENERATION : 0;
     pthread_mutex_lock(&mu);
     said[dst->mac[5]][b[3]].any = true;
@@ -147,7 +149,6 @@ static void sound(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
         if (i % 400 == 0) ask(who, gen, f, rate, how);   /* T_OPEN */
         usleep(500);
     }
-    UNTIL(snap().cfg_seq == cfg().seq);
     pthread_mutex_lock(&mu);
     plays = (__typeof__(plays)){ .who = who, .gen = gen, .bpf = eta_bytes_per_frame(f), .lead = how & SONG ? rate : rate / 10, .tone = tone };
     pthread_mutex_unlock(&mu);
@@ -287,7 +288,8 @@ int main(void)
     assert(opened == n && !told(2, ETA_T_OPEN_OK, 601));
     stuck = false;
     sound(2, 601, S32, 96000, 0);
-    puts("ok: an OPEN waits for the polling thread");
+    assert(!early);
+    puts("ok: an OPEN waits for the polling thread, and so does its OPEN_OK");
     end();
 
     /* Songs sent ahead, to one DAC: the next stream starts when the last 5 ms have been played (SPEC 10.4). */
