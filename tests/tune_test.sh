@@ -76,6 +76,16 @@ ETA_SYS=$S sh linux/eta-tune "$T/pc.conf" > "$T/out" 2>&1
 ok "MSI NIC" "ok: irq 51 (enp2s0) -> cpu 0"
 ok "DAC by card number, legacy irq" "ok: irq 60 (DAC 1, 0000:00:14.0) -> cpu 0"
 is "irq 60 moved" "$S/proc/irq/60/smp_affinity_list" 0
+# Another DAC was chosen in eta-tui, with that one following: the one that leads counts, as in eta-rx.
+mkdir -p "$S/sys/devices/pci0000:00/0000:00:1a.0/usb1/1-1/1-1:1.0" "$S/sys/class/sound/card2" "$S/proc/irq/61" "$S/var/lib/eta-rx"
+echo 61 > "$S/sys/devices/pci0000:00/0000:00:1a.0/irq"
+ln -s ../../../devices/pci0000:00/0000:00:1a.0/usb1/1-1/1-1:1.0 "$S/sys/class/sound/card2/device"
+echo Max > "$S/sys/class/sound/card2/id"
+printf 'hw:CARD=Max,DEV=0 hw:CARD=Dragon,DEV=0' > "$S/var/lib/eta-rx/output"
+echo 0-1 > "$S/proc/irq/60/smp_affinity_list"
+ETA_SYS=$S sh linux/eta-tune "$T/pc.conf" > "$T/out" 2>&1
+ok "the DAC chosen in eta-tui: its irq" "ok: irq 61 (DAC Max, 0000:00:1a.0) -> cpu 0"
+is "the config's DAC: left alone" "$S/proc/irq/60/smp_affinity_list" 0-1
 
 # usb_direct: a DAC left without a driver goes back to it, even with the setting off again; with it
 # on, user eta gets the DAC in use and no other.
