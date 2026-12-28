@@ -1321,8 +1321,9 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                 }
             }
         }
-        if (h.paired && rx.sink != &sim_sink && now >= h.next_outputs) {   /* SPEC 1.5: a device came or went: */
-            h.next_outputs = now + 2000 * MS;                               /* the paired senders' DAC lists follow */
+        if (rx.sink != &sim_sink && now >= h.next_outputs) {   /* SPEC 1.5: a device came or went: */
+            h.next_outputs = now + 2000 * MS;                   /* the paired senders' DAC lists follow */
+            if (h.st != STREAMING && fresh && !s.running) rx.sink->delay(0, NULL);   /* a DAC we hold: the polling thread only sees it go while it plays */
             rx_output o[8];
             int k = alsa_outputs(o, 8);
             uint64_t x = 1469598103934665603ULL;
@@ -1330,7 +1331,11 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                 for (const char *c = o[i].id; *c; c++) x = (x ^ (uint8_t)*c) * 1099511628211ULL;
             if (h.outputs_hash && x != h.outputs_hash) {
                 fprintf(stderr, "eta-rx: playback devices changed (%d now)\n", k);
-                caps_to_all();
+                if (h.caps.n && !h.dac_open) {   /* one we don't hold may be the one that went, or another has its place */
+                    rx.sink->caps(&h.caps);
+                    apply_latencies();
+                }
+                if (!h.caps.n && h.st == IDLE) dac_lost(); else caps_to_all();   /* SPEC 12.2: IDLE + DAC lost -> NO_DAC */
             }
             h.outputs_hash = x;
         }
