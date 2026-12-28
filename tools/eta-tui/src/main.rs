@@ -383,6 +383,16 @@ impl App {
         }
     }
 
+    /// On quitting: a default just chosen gets its cycle too, or the new buffer would stay with the old one. 5 s at most.
+    fn settle(&mut self) {
+        if self.want_cycle.is_none() { return; }
+        while self.want_cycle.is_some() {
+            std::thread::sleep(POLL);
+            self.poll();
+        }
+        if let Some((m, true)) = &self.msg { eprintln!("eta-tui: {m}"); }
+    }
+
     /// eta play is running (the sender's status has a player object).
     fn playing(&self) -> bool {
         self.status.as_ref().ok().and_then(|v| v.get("player")).is_some_and(|p| !p.is_null())
@@ -1600,6 +1610,7 @@ fn main() -> std::io::Result<()> {
         }
     })();
     ratatui::restore();
+    app.settle();
     result
 }
 
@@ -1743,6 +1754,11 @@ mod tests {
         app.want_cycle = Some((50_000, 500, Instant::now() - Duration::from_secs(6)));   // the receiver never took it
         app.poll();
         assert!(app.want_cycle.is_none() && app.msg.as_ref().unwrap().1 && app.current_default() == Some(1));
+        app.set_default(0);
+        assert!(app.key(KeyCode::Char('q')) && app.want_cycle.is_some());   // quit at once
+        app.settle();
+        app.poll();
+        assert_eq!(app.current_default(), Some(0));
         std::fs::remove_file(&path).ok();
     }
 
