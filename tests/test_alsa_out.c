@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include "../linux/eta-rx/alsa_out.c"
 
-static _Atomic int card = 1;              /* 0: unplugged; another number: plugged in again */
+static _Atomic int card = 1, card2 = 1;   /* 0: unplugged; another number: plugged in again. card2: the second DAC's, in test_open.c */
 static _Atomic int opened, closed;
 struct _snd_pcm { int card, dev; bool running; uint64_t t0, looked; snd_pcm_uframes_t written, last, frames; uint32_t rate, width; uint8_t *mem; snd_pcm_channel_area_t ar[2]; };
 struct _snd_pcm_hw_params { unsigned rate; };
@@ -16,12 +16,14 @@ enum { FRAMES = 8192 };
 /* test_open.c: also S16 and 96 kHz (not card 2), a buffer of 40 ms as asked for, and cards that take their time to open, or refuse. They
  * play no more than 5 ms between two looks: a busy machine doesn't run them dry. Card 11 is card 1 plugged in again. */
 static bool wide;
-static _Atomic bool refuses;
-static _Atomic bool beside;                   /* another card came */
+static _Atomic bool refuses, dry;             /* dry: runs dry at the next look */
 static _Atomic bool plays_on[RX_MAX_DACS];   /* started, and not stopped since */
+enum { FIRST = 0xee };                        /* the first byte of a stream, in test_open.c */
+static _Atomic bool from_first;              /* the leader was given that */
 static _Atomic uint8_t heard[RX_MAX_DACS];   /* the first byte of what each was given last, but for silence */
 
-static bool there(snd_pcm_t *h) { return h->card == card; }
+static int plugged(int dev) { return dev ? card2 : card; }
+static bool there(snd_pcm_t *h) { return h->card == plugged(h->dev); }
 static snd_pcm_uframes_t queued(snd_pcm_t *h)
 {
     if (there(h)) {
@@ -37,15 +39,17 @@ snd_pcm_state_t snd_pcm_state(snd_pcm_t *h) { return !there(h) ? SND_PCM_STATE_D
 snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *h)
 {
     snd_pcm_uframes_t q = queued(h);
+    if (dry && h->running) { dry = false; return -EPIPE; }
     return h->running && !q ? -EPIPE : (snd_pcm_sframes_t)(h->frames - q);
 }
 int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
 {
     (void)s; (void)m;
-    if (!card) return -ENODEV;
+    int dev = atoi(n + 3);   /* "hw:1" */
+    if (!plugged(dev)) return -ENODEV;
     *h = calloc(1, sizeof **h);
-    (*h)->card = card;
-    (*h)->dev = atoi(n + 3);   /* "hw:1" */
+    (*h)->card = plugged(dev);
+    (*h)->dev = dev;
     (*h)->width = 4;
     (*h)->frames = FRAMES;
     if (wide) usleep(3000);
@@ -69,6 +73,7 @@ snd_pcm_sframes_t snd_pcm_mmap_commit(snd_pcm_t *h, snd_pcm_uframes_t off, snd_p
     (void)off;
     h->written += n;
     if (n && h->mem[0]) heard[h->dev] = h->mem[0];
+    if (n && h->mem[0] == FIRST && !h->dev) from_first = true;
     return (snd_pcm_sframes_t)n;
 }
 int snd_pcm_htimestamp(snd_pcm_t *h, snd_pcm_uframes_t *av, snd_htimestamp_t *t) { (void)h; (void)av; (void)t; return -1; }
@@ -104,13 +109,14 @@ int snd_pcm_sw_params(snd_pcm_t *h, snd_pcm_sw_params_t *p) { (void)h; (void)p; 
 int snd_pcm_info(snd_pcm_t *h, snd_pcm_info_t *i) { (void)h; (void)i; return 0; }
 int snd_pcm_info_get_card(const snd_pcm_info_t *i) { (void)i; return 0; }
 int snd_card_get_name(int c, char **n) { (void)c; *n = strdup("Test DAC"); return 0; }
-/* alsa_outputs: no cards to list, unless wide: the one that is there */
-int snd_card_next(int *c) { *c = wide && card && *c < 0 ? 0 : -1; return 0; }
-int snd_ctl_open(snd_ctl_t **c, const char *n, int m) { (void)c; (void)n; (void)m; return wide ? 0 : -ENODEV; }
+/* alsa_outputs: no cards to list, unless wide: those that are there */
+static int listing;
+int snd_card_next(int *c) { while (++*c < 2) if (wide && plugged(*c)) return 0; *c = -1; return 0; }
+int snd_ctl_open(snd_ctl_t **c, const char *n, int m) { (void)c; (void)m; listing = atoi(n + 3); return wide ? 0 : -ENODEV; }
 int snd_ctl_close(snd_ctl_t *c) { (void)c; return 0; }
 size_t snd_ctl_card_info_sizeof(void) { return 1; }
 int snd_ctl_card_info(snd_ctl_t *c, snd_ctl_card_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
-const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return card % 10 == 2 || beside ? "Second" : "First"; }
+const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return listing ? "Beside" : card % 10 == 2 ? "Second" : "First"; }
 const char *snd_ctl_card_info_get_name(const snd_ctl_card_info_t *i) { (void)i; return ""; }
 int snd_ctl_pcm_next_device(snd_ctl_t *c, int *d) { (void)c; *d = wide && *d < 0 ? 0 : -1; return 0; }
 int snd_ctl_pcm_info(snd_ctl_t *c, snd_pcm_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
@@ -139,9 +145,9 @@ int main(void)
     alsa_sink.fill(0, &rx.ring, 960);
     alsa_sink.start(0);
     now_ns += 5000000;
-    assert(alsa_sink.delay(0, NULL) == 720 && !alsa_lost());
+    assert(alsa_sink.delay(0, NULL) == 720 && !alsa_lost(0));
     now_ns += 15000000;
-    assert(alsa_sink.delay(0, NULL) == -1 && !alsa_lost());        /* ran dry: not unplugged */
+    assert(alsa_sink.delay(0, NULL) == -1 && !alsa_lost(0));        /* ran dry: not unplugged */
     alsa_sink.stop(0);
     alsa_sink.fill(0, &rx.ring, 960);
     alsa_sink.start(0);
@@ -149,16 +155,16 @@ int main(void)
     assert(alsa_sink.delay(0, NULL) == 720);
     card = 0;                                                       /* unplugged */
     now_ns += 5000000;
-    assert(alsa_sink.delay(0, NULL) == 720 && alsa_lost());        /* the position stands still: no underrun to count */
+    assert(alsa_sink.delay(0, NULL) == 720 && alsa_lost(0));        /* the position stands still: no underrun to count */
     alsa_sink.caps(&c);
-    assert(!c.n && alsa_sink.open(0, ETA_FMT_S32_LE, 48000) == ETA_ERR_NO_DAC && !alsa_lost());
+    assert(!c.n && alsa_sink.open(0, ETA_FMT_S32_LE, 48000) == ETA_ERR_NO_DAC && !alsa_lost(0));
     card = 2;                                                       /* back */
     alsa_sink.caps(&c);
-    assert(c.n == 1 && !alsa_sink.open(0, ETA_FMT_S32_LE, 48000) && alsa_sink.delay(0, NULL) == 0 && !alsa_lost());
+    assert(c.n == 1 && !alsa_sink.open(0, ETA_FMT_S32_LE, 48000) && alsa_sink.delay(0, NULL) == 0 && !alsa_lost(0));
     card = 3;                                                       /* out and in again between two looks */
-    assert(alsa_sink.delay(0, NULL) == 0 && alsa_lost());
+    assert(alsa_sink.delay(0, NULL) == 0 && alsa_lost(0));
     alsa_sink.close(0);
-    assert(!alsa_lost() && opened == closed);
+    assert(!alsa_lost(0) && opened == closed);
     puts("ok: an unplugged DAC is noticed, and plays again when it is back");
     return 0;
 }

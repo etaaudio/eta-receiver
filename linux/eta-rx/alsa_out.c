@@ -181,7 +181,7 @@ static void stop(int d)
     if (h) { snd_pcm_drop(h); snd_pcm_prepare(h); leave(d); }
 }
 
-bool alsa_lost(void) { return atomic_load(&a[0].gone); }
+bool alsa_lost(int d) { return atomic_load(&a[d].gone); }
 
 int alsa_outputs(rx_output *o, int max)
 {

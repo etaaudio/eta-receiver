@@ -48,6 +48,7 @@ static struct {
     uint64_t start_ns, next_status, verify_done_at, rate_t, next_dac_try, next_outputs, next_port;
     uint64_t told;                  /* the last ERROR to any sender that isn't paired */
     bool dac_open;                  /* the sink holds the DAC: from OPEN until DAC_RELEASE_NS after the stream */
+    uint8_t away;                   /* follower DACs that were unplugged, or in use elsewhere, as bits like rx_cfg.dacs */
     struct { rx_addr who; eta_format fmt; uint32_t rate, buffer_us; } open_for;   /* what the DACs were opened for, until a CLOSE or a timeout; rate = 0: nothing */
     uint64_t idle_at;               /* when the last stream ended */
     uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
@@ -108,7 +109,7 @@ static bool saw(const rx_addr *src, const eta_tlv_index *t)
  * Direct USB output queues 4 ms at least, so not there. Simulated DACs offer every size, for tests. */
 static uint32_t smallest_us(void) { return rx.sink == &sim_sink ? 350 : rx.busy && rx.sink != &usb_sink ? 1000 : ETA_BUFFER_MIN_MS * 1000; }
 
-/* Senders unpaired here one by one: pair_all leaves them out until someone lets them in, or a restart. */
+/* Senders unpaired here one by one (SPEC 11.3): they stay out until someone lets them in, every sender is unpaired, or a restart. */
 static bool kept_out(const uint8_t *id)
 {
     for (int i = 0; id && i < RX_MAX_PEERS; i++) if (!memcmp(h.out[i], id, ETA_DEVID_LEN)) return true;
@@ -156,6 +157,14 @@ static void set_target(bool has, int32_t ns)
         rx.cfg.target_ns = ns;
         rx.cfg.seq++;
     }
+    pthread_mutex_unlock(&rx.cfg_mu);
+}
+
+static void set_dacs(uint8_t dacs)   /* the stream goes on with these */
+{
+    pthread_mutex_lock(&rx.cfg_mu);
+    rx.cfg.dacs = dacs;
+    rx.cfg.seq++;
     pthread_mutex_unlock(&rx.cfg_mu);
 }
 
@@ -540,6 +549,19 @@ static int open_wrong(const eta_tlv_index *t, const rx_addr *src, const char **w
     return 0;
 }
 
+/* Revision 1.10: opens a follower DAC. False: it sits this stream out, and the others play. */
+static bool join(int d, eta_format f, uint32_t rate)
+{
+    int e = rx.sink->open(d, f, rate);
+    bool was = h.away >> d & 1, is = e == ETA_ERR_NO_DAC;
+    h.away = (uint8_t)((h.away & ~(1u << d)) | (unsigned)is << d);
+    if (!e) return true;
+    rx.sink->close(d);
+    if (is && !was) fprintf(stderr, "eta-rx: %s is unplugged or in use: the leader DAC plays alone\n", rx.dev[d]);
+    if (!is) fprintf(stderr, "eta-rx: %s can't play format 0x%02x at %u Hz: the leader DAC plays alone\n", rx.dev[d], f, rate);
+    return false;
+}
+
 static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch)   /* false: once more when the stream before has ended */
 {
     const char *why;
@@ -571,13 +593,7 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
         return true;
     }
     uint8_t dacs = 1;   /* revision 1.10: the follower DACs that take this format too; the others sit this stream out */
-    for (int d = 1; d < rx.ndev; d++) {
-        if ((same && c.dacs >> d & 1) || rx.sink->open(d, f, rate) == 0) dacs |= (uint8_t)(1u << d);
-        else {
-            rx.sink->close(d);
-            fprintf(stderr, "eta-rx: %s can't play format 0x%02x at %u Hz: the leader DAC plays alone\n", rx.dev[d], f, rate);
-        }
-    }
+    for (int d = 1; d < rx.ndev; d++) if ((same && c.dacs >> d & 1) || join(d, f, rate)) dacs |= (uint8_t)(1u << d);
     uint64_t ahead = 0;   /* revision 1.19: as much as there is memory for now; even, for DSD inside PCM */
     if (t->v[ETA_TAG_AHEAD_FRAMES] && t->n[ETA_TAG_AHEAD_FRAMES] == 4 && rx.ndev == 1) {
         uint64_t most = ahead_room() / eta_bytes_per_frame(f);
@@ -656,7 +672,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
     } else if (fresh && h.paired && pi < 0) {
         caps_to_all();   /* revision 1.8: tell the paired senders someone is waiting (CAPS WAITING) */
     }
-    if (h.paired && pi < 0) {
+    if (pi < 0 && (h.paired || kept_out(id))) {
         if (asks) send_error(src, ETA_ERR_NOT_PAIRED, "not paired with this sender");
         return;
     }
@@ -684,7 +700,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         }
         break;
     case ETA_T_OPEN:
-        if (h.st == STREAMING && !active) {   /* one stream at a time */
+        if ((h.st == STREAMING || h.hold_n) && !active) {   /* one stream at a time; the held OPEN is the active sender's next one */
             if (!t.v[ETA_TAG_TAKEOVER] || pi < 0) {   /* the first sender to play keeps the DAC */
                 send_error(src, ETA_ERR_BUSY, "playing from another sender");
                 break;
@@ -697,7 +713,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             }
             /* SPEC 1.7: newest audio wins. End the stream as if its sender had sent CLOSE, and say why. */
             rx_cfg c = get_cfg();
-            set_cfg(true, false, c.gen, c.fmt, c.rate);
+            set_cfg(c.open, false, c.gen, c.fmt, c.rate);
             go(IDLE);
             rx_addr old = h.peer;
             *told(&old) = 0;   /* not rate-limited away: it would go on sending */
@@ -874,7 +890,7 @@ static int build_status(char *o, size_t cap)
         P("%s{\"id\":", d ? "," : "");
         S(rx.dev[d]);
         P(",\"leader\":%s,\"state\":\"%s\",\"latency_us\":%d", d ? "false" : "true",
-          h.st != STREAMING ? "idle" : !on ? "format not shared: the leader plays alone" : s.dac[d].running ? "playing" : "starting",
+          h.st != STREAMING ? "idle" : h.away >> d & 1 ? "unplugged or in use: the leader plays alone" : !on ? "format not shared: the leader plays alone" : s.dac[d].running ? "playing" : "starting",
           (int)(atomic_load(&rx.lat_ns[d]) / 1000));
         if (d) {
             P(",\"error_ns\":");
@@ -1135,6 +1151,7 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         stop_stream();
         h.paired = false;
         h.pt.n = 0;
+        memset(h.out, 0, sizeof h.out);
         memset(&h.peer, 0, sizeof h.peer);
         h.peer_name[0] = 0;
         set_cfg(false, false, 0, 0, 0);   /* the polling thread stops accepting audio from the old peers */
@@ -1146,12 +1163,16 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         int i = rx_peers_by_text(&h.pt, cmd + 7);   /* DEVICE_ID hex or address */
         if (i < 0) return ok_reply(o, cap, "not a paired device");
         bool was_active = rx_addr_same(&h.pt.p[i].a, &h.peer);
-        if (h.pt.p[i].has_id) {
-            memcpy(h.out[h.n_out], h.pt.p[i].id, ETA_DEVID_LEN);
+        rx_peers was = h.pt;
+        rx_peers_del(&h.pt, i);
+        if (save_peers()) {   /* it would be back after a restart: nothing changes */
+            h.pt = was;
+            return ok_reply(o, cap, "could not save the pairing file");
+        }
+        if (was.p[i].has_id) {
+            memcpy(h.out[h.n_out], was.p[i].id, ETA_DEVID_LEN);
             h.n_out = (h.n_out + 1) % RX_MAX_PEERS;
         }
-        rx_peers_del(&h.pt, i);
-        if (save_peers()) return ok_reply(o, cap, "could not save the pairing file");
         fprintf(stderr, "eta-rx: unpaired %s from the status socket (%d paired)\n", cmd + 7, h.pt.n);
         if (was_active) {
             stop_stream();
@@ -1313,7 +1334,13 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             send_status(&s);
             h.next_status = now + 100 * MS;
         }
-        bool unplugged = alsa_lost();
+        for (int d = 1; d < rx.ndev; d++) if (alsa_lost(d)) {   /* the music goes on without it */
+            fprintf(stderr, "eta-rx: %s was unplugged\n", rx.dev[d]);
+            rx.sink->close(d);
+            h.away |= (uint8_t)(1u << d);   /* until it is listed again, below */
+            set_dacs(get_cfg().dacs & (uint8_t)~(1u << d));
+        }
+        bool unplugged = alsa_lost(0);
         if (h.caps.n && (usb_lost() || unplugged)) {
             fprintf(stderr, "eta-rx: the DAC stopped\n");
             if (h.paired) dac_lost();
@@ -1350,6 +1377,8 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
                 if (!h.caps.n && h.st == IDLE) dac_lost(); else caps_to_all();   /* SPEC 12.2: IDLE + DAC lost -> NO_DAC */
             }
             h.outputs_hash = x;
+            for (int i = 0, d; i < k && h.st == STREAMING; i++)   /* a follower DAC that was away joins the stream */
+                if ((d = output_index(&o[i])) > 0 && h.away >> d & 1 && join(d, c.fmt, c.rate)) set_dacs(get_cfg().dacs | (uint8_t)(1u << d));
         }
         if (now >= h.next_port) {   /* a USB network adapter that is back is a new port, and the sockets are the old one's */
             h.next_port = now + 1000 * MS;

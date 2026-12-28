@@ -3,6 +3,7 @@
 #define PRETEND_ALSA_ONLY
 #include "test_alsa_out.c"
 #include "eta_timeline.h"
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -50,6 +51,7 @@ int net_next(net_t *n, net_pkt *k)
         h.frames = (uint16_t)((sizeof b - ETA_AUDIO_HDR) / plays.bpf);
         eta_audio_hdr_write(b, &h);
         memset(b + ETA_AUDIO_HDR, plays.tone, sizeof b - ETA_AUDIO_HDR);
+        if (!plays.pos) b[ETA_AUDIO_HDR] = FIRST;
         *k = (net_pkt){ .data = b, .len = ETA_AUDIO_HDR + h.frames * plays.bpf, .src = addr(plays.who), .ts_ns = rx_mono() };
         plays.pos += h.frames;
     } else any = 0;
@@ -92,13 +94,15 @@ static _Atomic unsigned port = 5;     /* the network port's number */
 unsigned if_nametoindex(const char *n) { (void)n; return port; }
 int status_open(const char *p) { (void)p; return 0; }
 static const char *_Atomic command;   /* for the status socket */
+static _Atomic bool agreed;           /* the answer to it: ok */
 static _Atomic unsigned turns;        /* of the helper's loop */
 void status_serve(int (*handle)(const char *, char *, size_t))
 {
     static char o[1024];
-    if (command) { handle(command, o, sizeof o); command = NULL; }
+    if (command) { handle(command, o, sizeof o); agreed = !strncmp(o, "{\"ok\":true", 10); command = NULL; }
     turns++;
 }
+static bool tell(const char *c) { command = c; UNTIL(!command); return agreed; }
 
 /* ---- the senders ---- */
 static uint8_t m[256];
@@ -160,12 +164,15 @@ static void sound(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
         if (i % 400 == 0) ask(who, gen, f, rate, how);   /* T_OPEN */
         usleep(500);
     }
+    from_first = false;
     pthread_mutex_lock(&mu);
     plays = (__typeof__(plays)){ .who = who, .gen = gen, .bpf = eta_bytes_per_frame(f), .lead = how & SONG ? rate : rate / 10, .tone = tone };
     pthread_mutex_unlock(&mu);
     UNTIL(hear(tone));
     rx_snap s = snap();
-    assert(!s.counters[C_GAPS] && !s.counters[C_LATE] && !s.counters[C_UNDERRUN] && !cfg().ahead == !(how & SONG));
+    assert(!s.counters[C_GAPS] && !s.counters[C_LATE] && !cfg().ahead == !(how & SONG));
+    assert(!s.counters[C_UNDERRUN] || rx.buffer_us < 10000);   /* so little runs dry on a busy machine */
+    assert(from_first || how & SONG);   /* a song follows on what is still queued */
 }
 static void play(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
 {
@@ -230,6 +237,7 @@ int main(void)
         snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
         snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
         snprintf(f, sizeof f, "%s/buffer_ms", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/peer.tmp", dir); rmdir(f);
         return rmdir(dir) || how;
     }
     assert(!ring_alloc(&rx.ring));
@@ -266,6 +274,21 @@ int main(void)
     play(1, gen++, S16, 48000, 0);
     assert(!cfg().has_target);
     puts("ok: a new stream follows nobody yet");
+
+    /* A sender vanishes and the DAC, on a small buffer, runs dry: nothing comes to go on with (revision 1.12). The next stream is new and
+     * keeps its first moment. */
+    atomic_store(&rx.buffer_us, 9000);
+    play(1, gen++, S16, 48000, 0);
+    pthread_mutex_lock(&mu);
+    plays.who = 0;
+    pthread_mutex_unlock(&mu);
+    UNTIL(!snap().ring_level);
+    dry = true;
+    UNTIL(!snap().running);
+    silence();
+    play(1, gen++, S16, 48000, 0);
+    atomic_store(&rx.buffer_us, 50000);
+    puts("ok: a small buffer that ran dry costs the next stream nothing");
 
     /* The DAC refuses what it lists: that ends the stream, and says so (SPEC 12.2 knows no STREAMING without a DAC). */
     refuses = true;
@@ -326,17 +349,32 @@ int main(void)
     assert(opened == n && !plays_on[0] && !plays_on[1]);
     sound(1, gen++, S16, 48000, 0);
     assert(opened == n);
-    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that came */
+    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that went or came */
         if (i == 0) { bye(1, (uint16_t)(gen - 1)); UNTIL(!cfg().accepting); }
         if (i == 1) silence();
         if (i == 2) { command = "buffer 40"; UNTIL(!command); }
-        if (i == 6) { beside = true; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
+        if (i == 6) for (int k = 0; k < 2; k++) { card2 = k; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
         n = opened;
         play(i < 3 ? 1 : 2, gen++, i < 4 ? S16 : S32, i < 5 ? 48000 : 96000, i == 3 ? TAKEOVER : 0);
         assert(opened == n + 2);
     }
-    beside = false;
     puts("ok: a slow DAC stays open for the same sender's next OPEN");
+
+    /* The DAC beside the leader is unplugged: the music goes on without it. Back again, it joins in, and the leader never stopped. Also
+     * when it was out so shortly that the list of devices never changed. */
+    play(2, gen++, S32, 96000, 0);
+    for (int shortly = 0; shortly < 2; shortly++) {
+        n = opened;
+        card2 = 0;
+        UNTIL(!plays_on[1] && !(cfg().dacs & 2));
+        if (!shortly) for (int k = 0; k < 3; k++) a_second();
+        heard[1] = 0;
+        card2 = 11;
+        for (int k = 0; k < 3; k++) a_second();
+        UNTIL(plays_on[1] && heard[1] == heard[0]);
+        assert(opened == n + 1 && cfg().dacs == 3 && cfg().accepting && !snap().counters[C_UNDERRUN]);
+    }
+    puts("ok: a second DAC unplugged and back while it plays");
 
     /* The polling thread is held up: the DACs stay as they are until it is back, and the helper goes on with the rest. */
     forget();
@@ -363,8 +401,23 @@ int main(void)
     play(1, 702, S32, 96000, SONG);
     play(1, 703, S16, 48000, SONG);
     play(2, 703, S32, 96000, SONG | TAKEOVER);
-    end();
     puts("ok: after a song sent ahead");
+
+    /* Another sender waits for its turn and asks while the next song waits for that end: it isn't its turn. Unless it takes over. */
+    a_second();
+    forget();
+    ask(2, 704, S16, 48000, SONG);
+    ask(1, 800, S16, 48000, 0);
+    UNTIL(told(1, ETA_T_ERROR, ETA_ERR_BUSY));
+    sound(2, 704, S16, 48000, SONG);
+    a_second();
+    forget();
+    ask(2, 705, S16, 48000, SONG);
+    ask(1, 801, S32, 96000, TAKEOVER);
+    sound(1, 801, S32, 96000, TAKEOVER);
+    assert(told(2, ETA_T_ERROR, ETA_ERR_TAKEN_OVER));
+    end();
+    puts("ok: nobody else's turn between two songs");
 
     /* The DAC is unplugged while nothing plays: the senders hear it, and when it is back (SPEC 12.2). Held by the receiver or not. */
     begin(1);
@@ -402,6 +455,41 @@ int main(void)
     puts("ok: another DAC in its place");
 
     end();
+
+    /* One sender unpaired. If that can't be saved nothing changes, or it would be back after a restart: here a folder is in the way. */
+    #define ONE "01000000000000000000000000000000"
+    card = 1;
+    begin(1);
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s/peer.tmp", dir);
+    play(1, gen, S16, 48000, 0);
+    assert(!mkdir(tmp, 0700));
+    assert(!tell("unpair " ONE) && !rmdir(tmp));
+    a_second();
+    assert(cfg().accepting && cfg().gen == gen);
+    gen++;
+    assert(tell("unpair " ONE) && !cfg().accepting);   /* still there to unpair */
+    puts("ok: a sender unpaired, or not if that can't be saved");
+
+    /* The only one: it stays out as well, until someone lets it in (SPEC 11.3), and the next one that comes pairs. */
+    assert(tell("unpair"));
+    hello(1);
+    UNTIL(told(1, ETA_T_STATUS, ETA_ST_IDLE));
+    later += 1001 * MS;   /* one ERROR a second */
+    assert(tell("unpair " ONE));
+    forget();
+    hello(1);
+    UNTIL(told(1, ETA_T_ERROR, ETA_ERR_NOT_PAIRED));
+    assert(!told(1, ETA_T_CAPS, 4));
+    hello(2);
+    UNTIL(told(2, ETA_T_CAPS, 4));
+    assert(tell("pair " ONE) && told(1, ETA_T_CAPS, 4));
+    assert(tell("unpair " ONE) && tell("unpair"));   /* every one: all start anew */
+    forget();
+    hello(1);
+    UNTIL(told(1, ETA_T_CAPS, 4));
+    end();
+    puts("ok: the only sender unpaired stays out, and is let in again");
 
     /* A USB network adapter out and in again: a new port to Linux. The receiver ends, for its service to start it on that one, but only
      * once the port is there and the music that has arrived has played. */
