@@ -17,7 +17,7 @@ ETA's receiver: it takes bit-perfect audio from an ETA sender over Ethernet and 
 git clone --recurse-submodules https://github.com/etaaudio/eta-receiver && cd eta-receiver
 make -C linux                                  # needs ALSA's headers (libasound2-dev)
 (cd tools/eta-tui && cargo build --release)
-sh tests/run.sh && sh tests/setup_test.sh && sh tests/tune_test.sh
+sh tests/run.sh && sh tests/setup_test.sh && sh tests/tune_test.sh && sh tests/migrate_test.sh
 sh tests/ahead_test.sh                         # whole songs sent ahead, over a virtual cable
 ```
 

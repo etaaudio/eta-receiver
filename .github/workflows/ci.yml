@@ -40,9 +40,9 @@ jobs:
       - run: sh tests/run.sh
       - name: songs sent ahead, over a virtual cable
         run: sudo sh tests/ahead_test.sh
-      - run: shellcheck -s sh linux/eta-setup linux/eta-tune tests/tune_test.sh
-      - name: eta-setup and eta-tune (fake machines)
-        run: sh tests/setup_test.sh && sh tests/tune_test.sh
+      - run: shellcheck -s sh linux/eta-setup linux/eta-tune linux/migrate.sh tests/tune_test.sh tests/migrate_test.sh
+      - name: eta-setup, eta-tune and migrate.sh (fake machines)
+        run: sh tests/setup_test.sh && sh tests/tune_test.sh && sh tests/migrate_test.sh
       - name: eta-tui
         run: cargo build --release --locked && cargo test --release --locked
         working-directory: tools/eta-tui
