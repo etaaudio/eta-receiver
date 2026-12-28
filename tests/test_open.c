@@ -140,6 +140,14 @@ static void follow(int who, uint16_t gen)   /* SYNC: another receiver leads */
     PUT(ETA_TAG_GENERATION, g, 2); PUT(ETA_TAG_TARGET_LAG, lag, 4);
     say(who);
 }
+static void bye(int who, uint16_t gen)
+{
+    uint8_t g[2];
+    eta_put16(g, gen);
+    eta_ctrl_begin(m, sizeof m, ETA_T_CLOSE, (uint16_t)who);
+    PUT(ETA_TAG_GENERATION, g, 2);
+    say(who);
+}
 static bool hear(uint8_t tone) { for (int d = 0; d < rx.ndev; d++) if (heard[d] != tone) return false; return true; }
 
 /* After its OPEN_OK: that sender's sound, until another's. Every DAC plays it, from its first frame on. */
@@ -221,6 +229,7 @@ int main(void)
         wait(&how);
         snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
         snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/buffer_ms", dir); unlink(f);
         return rmdir(dir) || how;
     }
     assert(!ring_alloc(&rx.ring));
@@ -307,10 +316,32 @@ int main(void)
     play(2, 600, S16, 48000, TAKEOVER);
     puts("ok: the same number from another sender");
 
+    /* A DAC that takes long to open: its sender has given up when the OPEN_OK comes, and asks again under another number. The DACs stay
+     * open for that, or it would never play (SPEC 12.2: reopen if the format changed). Nothing of the stream before is heard. */
+    play(1, gen++, S16, 48000, TAKEOVER);
+    int n = opened;
+    forget();
+    ask(1, gen, S16, 48000, 0);
+    UNTIL(told(1, ETA_T_OPEN_OK, gen));
+    assert(opened == n && !plays_on[0] && !plays_on[1]);
+    sound(1, gen++, S16, 48000, 0);
+    assert(opened == n);
+    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that came */
+        if (i == 0) { bye(1, (uint16_t)(gen - 1)); UNTIL(!cfg().accepting); }
+        if (i == 1) silence();
+        if (i == 2) { command = "buffer 40"; UNTIL(!command); }
+        if (i == 6) { beside = true; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
+        n = opened;
+        play(i < 3 ? 1 : 2, gen++, i < 4 ? S16 : S32, i < 5 ? 48000 : 96000, i == 3 ? TAKEOVER : 0);
+        assert(opened == n + 2);
+    }
+    beside = false;
+    puts("ok: a slow DAC stays open for the same sender's next OPEN");
+
     /* The polling thread is held up: the DACs stay as they are until it is back, and the helper goes on with the rest. */
     forget();
     stuck = true;
-    int n = opened;
+    n = opened;
     ask(2, 601, S32, 96000, 0);
     UNTIL(!cfg().accepting);
     t = turns;
@@ -324,7 +355,10 @@ int main(void)
 
     /* Songs sent ahead, to one DAC: the next stream starts when the last 5 ms have been played (SPEC 10.4). */
     begin(1);
+    play(1, 699, S16, 48000, SONG);
+    n = opened;
     play(1, 700, S16, 48000, SONG);
+    assert(opened == n);
     play(1, 701, S32, 96000, 0);
     play(1, 702, S32, 96000, SONG);
     play(1, 703, S16, 48000, SONG);

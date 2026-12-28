@@ -17,6 +17,8 @@ enum { FRAMES = 8192 };
  * play no more than 5 ms between two looks: a busy machine doesn't run them dry. Card 11 is card 1 plugged in again. */
 static bool wide;
 static _Atomic bool refuses;
+static _Atomic bool beside;                   /* another card came */
+static _Atomic bool plays_on[RX_MAX_DACS];   /* started, and not stopped since */
 static _Atomic uint8_t heard[RX_MAX_DACS];   /* the first byte of what each was given last, but for silence */
 
 static bool there(snd_pcm_t *h) { return h->card == card; }
@@ -50,9 +52,9 @@ int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
     opened++;
     return 0;
 }
-int snd_pcm_close(snd_pcm_t *h) { free(h->mem); free(h); closed++; return 0; }
-int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = true; h->t0 = h->looked = rx_mono(); return 0; }
-int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = false; h->written = 0; return 0; }
+int snd_pcm_close(snd_pcm_t *h) { plays_on[h->dev] = false; free(h->mem); free(h); closed++; return 0; }
+int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = true; h->t0 = h->looked = rx_mono(); return 0; }
+int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = false; h->written = 0; return 0; }
 int snd_pcm_prepare(snd_pcm_t *h) { return there(h) ? 0 : -ENODEV; }
 int snd_pcm_mmap_begin(snd_pcm_t *h, const snd_pcm_channel_area_t **ar, snd_pcm_uframes_t *off, snd_pcm_uframes_t *n)
 {
@@ -108,7 +110,7 @@ int snd_ctl_open(snd_ctl_t **c, const char *n, int m) { (void)c; (void)n; (void)
 int snd_ctl_close(snd_ctl_t *c) { (void)c; return 0; }
 size_t snd_ctl_card_info_sizeof(void) { return 1; }
 int snd_ctl_card_info(snd_ctl_t *c, snd_ctl_card_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
-const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return card % 10 == 2 ? "Second" : "First"; }
+const char *snd_ctl_card_info_get_id(const snd_ctl_card_info_t *i) { (void)i; return card % 10 == 2 || beside ? "Second" : "First"; }
 const char *snd_ctl_card_info_get_name(const snd_ctl_card_info_t *i) { (void)i; return ""; }
 int snd_ctl_pcm_next_device(snd_ctl_t *c, int *d) { (void)c; *d = wide && *d < 0 ? 0 : -1; return 0; }
 int snd_ctl_pcm_info(snd_ctl_t *c, snd_pcm_info_t *i) { (void)c; (void)i; return wide ? 0 : -1; }
