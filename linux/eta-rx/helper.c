@@ -109,7 +109,7 @@ static bool saw(const rx_addr *src, const eta_tlv_index *t)
  * Direct USB output queues 4 ms at least, so not there. Simulated DACs offer every size, for tests. */
 static uint32_t smallest_us(void) { return rx.sink == &sim_sink ? 350 : rx.busy && rx.sink != &usb_sink ? 1000 : ETA_BUFFER_MIN_MS * 1000; }
 
-/* Senders unpaired here one by one: pair_all leaves them out until someone lets them in, or a restart. */
+/* Senders unpaired here one by one (SPEC 11.3): they stay out until someone lets them in, every sender is unpaired, or a restart. */
 static bool kept_out(const uint8_t *id)
 {
     for (int i = 0; id && i < RX_MAX_PEERS; i++) if (!memcmp(h.out[i], id, ETA_DEVID_LEN)) return true;
@@ -672,7 +672,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
     } else if (fresh && h.paired && pi < 0) {
         caps_to_all();   /* revision 1.8: tell the paired senders someone is waiting (CAPS WAITING) */
     }
-    if (h.paired && pi < 0) {
+    if (pi < 0 && (h.paired || kept_out(id))) {
         if (asks) send_error(src, ETA_ERR_NOT_PAIRED, "not paired with this sender");
         return;
     }
@@ -1151,6 +1151,7 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         stop_stream();
         h.paired = false;
         h.pt.n = 0;
+        memset(h.out, 0, sizeof h.out);
         memset(&h.peer, 0, sizeof h.peer);
         h.peer_name[0] = 0;
         set_cfg(false, false, 0, 0, 0);   /* the polling thread stops accepting audio from the old peers */
@@ -1162,12 +1163,16 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         int i = rx_peers_by_text(&h.pt, cmd + 7);   /* DEVICE_ID hex or address */
         if (i < 0) return ok_reply(o, cap, "not a paired device");
         bool was_active = rx_addr_same(&h.pt.p[i].a, &h.peer);
-        if (h.pt.p[i].has_id) {
-            memcpy(h.out[h.n_out], h.pt.p[i].id, ETA_DEVID_LEN);
+        rx_peers was = h.pt;
+        rx_peers_del(&h.pt, i);
+        if (save_peers()) {   /* it would be back after a restart: nothing changes */
+            h.pt = was;
+            return ok_reply(o, cap, "could not save the pairing file");
+        }
+        if (was.p[i].has_id) {
+            memcpy(h.out[h.n_out], was.p[i].id, ETA_DEVID_LEN);
             h.n_out = (h.n_out + 1) % RX_MAX_PEERS;
         }
-        rx_peers_del(&h.pt, i);
-        if (save_peers()) return ok_reply(o, cap, "could not save the pairing file");
         fprintf(stderr, "eta-rx: unpaired %s from the status socket (%d paired)\n", cmd + 7, h.pt.n);
         if (was_active) {
             stop_stream();

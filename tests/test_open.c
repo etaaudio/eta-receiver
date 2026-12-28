@@ -3,6 +3,7 @@
 #define PRETEND_ALSA_ONLY
 #include "test_alsa_out.c"
 #include "eta_timeline.h"
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -93,13 +94,15 @@ static _Atomic unsigned port = 5;     /* the network port's number */
 unsigned if_nametoindex(const char *n) { (void)n; return port; }
 int status_open(const char *p) { (void)p; return 0; }
 static const char *_Atomic command;   /* for the status socket */
+static _Atomic bool agreed;           /* the answer to it: ok */
 static _Atomic unsigned turns;        /* of the helper's loop */
 void status_serve(int (*handle)(const char *, char *, size_t))
 {
     static char o[1024];
-    if (command) { handle(command, o, sizeof o); command = NULL; }
+    if (command) { handle(command, o, sizeof o); agreed = !strncmp(o, "{\"ok\":true", 10); command = NULL; }
     turns++;
 }
+static bool tell(const char *c) { command = c; UNTIL(!command); return agreed; }
 
 /* ---- the senders ---- */
 static uint8_t m[256];
@@ -234,6 +237,7 @@ int main(void)
         snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
         snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
         snprintf(f, sizeof f, "%s/buffer_ms", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/peer.tmp", dir); rmdir(f);
         return rmdir(dir) || how;
     }
     assert(!ring_alloc(&rx.ring));
@@ -451,6 +455,41 @@ int main(void)
     puts("ok: another DAC in its place");
 
     end();
+
+    /* One sender unpaired. If that can't be saved nothing changes, or it would be back after a restart: here a folder is in the way. */
+    #define ONE "01000000000000000000000000000000"
+    card = 1;
+    begin(1);
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s/peer.tmp", dir);
+    play(1, gen, S16, 48000, 0);
+    assert(!mkdir(tmp, 0700));
+    assert(!tell("unpair " ONE) && !rmdir(tmp));
+    a_second();
+    assert(cfg().accepting && cfg().gen == gen);
+    gen++;
+    assert(tell("unpair " ONE) && !cfg().accepting);   /* still there to unpair */
+    puts("ok: a sender unpaired, or not if that can't be saved");
+
+    /* The only one: it stays out as well, until someone lets it in (SPEC 11.3), and the next one that comes pairs. */
+    assert(tell("unpair"));
+    hello(1);
+    UNTIL(told(1, ETA_T_STATUS, ETA_ST_IDLE));
+    later += 1001 * MS;   /* one ERROR a second */
+    assert(tell("unpair " ONE));
+    forget();
+    hello(1);
+    UNTIL(told(1, ETA_T_ERROR, ETA_ERR_NOT_PAIRED));
+    assert(!told(1, ETA_T_CAPS, 4));
+    hello(2);
+    UNTIL(told(2, ETA_T_CAPS, 4));
+    assert(tell("pair " ONE) && told(1, ETA_T_CAPS, 4));
+    assert(tell("unpair " ONE) && tell("unpair"));   /* every one: all start anew */
+    forget();
+    hello(1);
+    UNTIL(told(1, ETA_T_CAPS, 4));
+    end();
+    puts("ok: the only sender unpaired stays out, and is let in again");
 
     /* A USB network adapter out and in again: a new port to Linux. The receiver ends, for its service to start it on that one, but only
      * once the port is there and the music that has arrived has played. */
