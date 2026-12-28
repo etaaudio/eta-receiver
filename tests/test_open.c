@@ -345,17 +345,32 @@ int main(void)
     assert(opened == n && !plays_on[0] && !plays_on[1]);
     sound(1, gen++, S16, 48000, 0);
     assert(opened == n);
-    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that came */
+    for (int i = 0; i < 7; i++) {   /* anything else opens them afresh: a CLOSE, a timeout, another buffer, sender, format or rate, a card that went or came */
         if (i == 0) { bye(1, (uint16_t)(gen - 1)); UNTIL(!cfg().accepting); }
         if (i == 1) silence();
         if (i == 2) { command = "buffer 40"; UNTIL(!command); }
-        if (i == 6) { beside = true; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
+        if (i == 6) for (int k = 0; k < 2; k++) { card2 = k; a_second(); a_second(); t = turns; UNTIL(turns - t >= 3); }
         n = opened;
         play(i < 3 ? 1 : 2, gen++, i < 4 ? S16 : S32, i < 5 ? 48000 : 96000, i == 3 ? TAKEOVER : 0);
         assert(opened == n + 2);
     }
-    beside = false;
     puts("ok: a slow DAC stays open for the same sender's next OPEN");
+
+    /* The DAC beside the leader is unplugged: the music goes on without it. Back again, it joins in, and the leader never stopped. Also
+     * when it was out so shortly that the list of devices never changed. */
+    play(2, gen++, S32, 96000, 0);
+    for (int shortly = 0; shortly < 2; shortly++) {
+        n = opened;
+        card2 = 0;
+        UNTIL(!plays_on[1] && !(cfg().dacs & 2));
+        if (!shortly) for (int k = 0; k < 3; k++) a_second();
+        heard[1] = 0;
+        card2 = 11;
+        for (int k = 0; k < 3; k++) a_second();
+        UNTIL(plays_on[1] && heard[1] == heard[0]);
+        assert(opened == n + 1 && cfg().dacs == 3 && cfg().accepting && !snap().counters[C_UNDERRUN]);
+    }
+    puts("ok: a second DAC unplugged and back while it plays");
 
     /* The polling thread is held up: the DACs stay as they are until it is back, and the helper goes on with the rest. */
     forget();
