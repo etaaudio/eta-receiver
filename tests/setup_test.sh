@@ -277,5 +277,10 @@ echo "#1 SMP PREEMPT Debian" > "$T/m2/proc/sys/kernel/version"
 run m2 check
 expect "check: plain kernel, nothing isolated" "kernel PREEMPT_RT: no; poll_cpu 3 isolated: no"
 
+# eta-rx ends by itself, without an error, when its network adapter comes back as a new port: only its service brings it back.
+OUT=
+expect "systemd starts eta-rx again whenever it ends" '^Restart=always$' linux/eta-rx/eta-rx.service
+expect "and so does OpenRC" '^supervisor=supervise-daemon$' linux/eta-rx/eta-rx.openrc
+
 echo
 [ "$fails" = 0 ] && echo "setup_test: all passed" || { echo "setup_test: $fails failed"; exit 1; }
