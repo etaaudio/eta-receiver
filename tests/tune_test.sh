@@ -1,6 +1,8 @@
 #!/bin/sh
 # eta-tune's interrupt placement against a fake /proc and /sys (ETA_SYS). Other steps fail
 # harmlessly as a normal user; only the irq lines are checked.
+# As root they would change this machine (network, real-time limit), so not as root.
+[ "$(id -u)" != 0 ] || exec setpriv --reuid=65534 --regid=65534 --clear-groups sh "$0"
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
