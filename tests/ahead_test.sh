@@ -36,8 +36,8 @@ port() {
     "$RX" --config "$D/port/conf" --no-alsa --seconds 15 --status-socket "$D/port/sock" 2>"$D/port/err" & p=$!
     sleep 1; ip link del sport; sleep 1
     a=$(awk '{ print $14 + $15 }' "/proc/$p/stat"); sleep 2; a=$(($(awk '{ print $14 + $15 }' "/proc/$p/stat") - a))   # in 1/100 s
-    ip link add sport type veth peer name rport && ip link set rport up; sleep 3
-    if kill -0 $p 2>/dev/null; then echo "FAILED port: still on the one that is gone"; elif [ "$a" -gt 60 ]; then echo "FAILED port: $((a / 2)) % of the processor"; else echo "ok port"; return; fi
+    ip link add sport type veth peer name rport && ip link set rport up; sleep 3; kill -0 $p 2>/dev/null; gone=$?; ip link del sport
+    if [ $gone = 0 ]; then echo "FAILED port: still on the one that is gone"; elif [ "$a" -gt 60 ]; then echo "FAILED port: $((a / 2)) % of the processor"; else echo "ok port"; return; fi
     cat "$D/port/err"
 }
 export V=--verify
