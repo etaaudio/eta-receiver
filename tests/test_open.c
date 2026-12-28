@@ -11,11 +11,12 @@
 #define UNTIL(x) do { for (int i_ = 0; !(x); i_++) { if (i_ == 20000) { fprintf(stderr, "test_open.c:%d: never: %s\n", __LINE__, #x); abort(); } usleep(500); } } while (0)
 
 struct rx rx = { .cfg_mu = PTHREAD_MUTEX_INITIALIZER, .snap_mu = PTHREAD_MUTEX_INITIALIZER };
+static _Atomic uint64_t later;   /* the clock is this far ahead */
 uint64_t rx_mono(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec + later;
 }
 
 static rx_cfg cfg(void) { pthread_mutex_lock(&rx.cfg_mu); rx_cfg c = rx.cfg; pthread_mutex_unlock(&rx.cfg_mu); return c; }
@@ -229,6 +230,8 @@ int main(void)
     hello(1);
     UNTIL(told(1, ETA_T_CAPS, 0));
     assert(!told(1, ETA_T_ERROR, ETA_ERR_UNSUPPORTED_FORMAT) || rx_mono() - since >= 1000 * MS);   /* one ERROR a second */
+    later += 5001 * MS;
+    UNTIL(opened == closed);   /* hog = off: other programs may have every DAC now, the one beside it too */
     puts("ok: a format the DAC refuses");
 
     /* Two senders with the same number: a new stream all the same. */

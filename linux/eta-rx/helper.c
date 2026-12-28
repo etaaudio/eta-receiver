@@ -530,7 +530,7 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
     }
     if (!let_go()) return false;
     int e = rx.sink->open(0, f, rate);
-    h.dac_open = e == 0;
+    if (!e) h.dac_open = true;   /* else the DACs beside it may still be open: released with the rest */
     if (e) {
         send_error(src, (uint16_t)e, e == ETA_ERR_NO_DAC ? "DAC unavailable" : "DAC refused format");
         if (e == ETA_ERR_NO_DAC) dac_lost();
