@@ -260,7 +260,7 @@ fn in_use(items: &[Value]) -> Vec<String> {
 /// The pairing popup (both roles): `peers` refreshed about once a second.
 struct Pairing {
     peers: Result<Value, String>,
-    sel: usize,
+    sel: String, // the marked device's id, as the list changes its order all the time; "": none yet
     confirm: Option<String>, // id of a `refused` device awaiting y/n
     unpair_one: Option<String>, // receiver: id of a paired sender awaiting y/n to unpair just it
     last: Instant,
@@ -399,15 +399,14 @@ impl App {
     }
 
     fn open_pairing(&mut self) {
-        self.pairing = Some(Pairing { peers: Err("loading".into()), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        self.pairing = Some(Pairing { peers: Err("loading".into()), sel: String::new(), confirm: None, unpair_one: None, last: Instant::now() });
         self.refresh_peers();
     }
 
     fn refresh_peers(&mut self) {
         let peers = command(&self.socket, "peers");
         if let Some(p) = &mut self.pairing {
-            let n = peers.as_ref().ok().map_or(0, |v| seen(v).len());
-            p.sel = p.sel.min(n.saturating_sub(1));
+            if p.sel.is_empty() { p.sel = peers.as_ref().ok().and_then(|v| seen(v).first().map(|it| sget(it, "id"))).unwrap_or_default(); }
             p.peers = peers;
             p.last = Instant::now();
         }
@@ -551,17 +550,18 @@ impl App {
                 return false;
             }
             let items: Vec<Value> = p.peers.as_ref().ok().map(seen).unwrap_or_default();
+            let at = items.iter().position(|it| sget(it, "id") == p.sel);   // None: it left the list, and nothing is marked
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => self.pairing = None,
-                KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(items.len().saturating_sub(1)),
+                KeyCode::Up | KeyCode::Char('k') => if let Some(it) = items.get(at.map_or(0, |i| i.saturating_sub(1))) { p.sel = sget(it, "id"); },
+                KeyCode::Down | KeyCode::Char('j') => if let Some(it) = items.get(at.map_or(0, |i| (i + 1).min(items.len() - 1))) { p.sel = sget(it, "id"); },
                 KeyCode::Char('u') => self.unpair_confirm = true,
                 KeyCode::Char('m') if auto.is_some() => {
                     let to = if auto == Some(true) { "off" } else { "on" };
                     self.run(&format!("autoswitch {to}"), &format!("moving to another receiver by itself: {to}"));
                 }
                 KeyCode::Enter => {
-                    if let Some(it) = items.get(p.sel) {
+                    if let Some(it) = at.map(|i| &items[i]) {
                         let id = sget(it, "id");
                         if sget(it, "status") == "refused" {
                             p.confirm = Some(id);
@@ -1356,8 +1356,8 @@ fn draw_pairing(f: &mut Frame, app: &App, p: &Pairing) {
             if items.is_empty() {
                 lines.push(Line::from(Span::styled(format!("(no {} heard in the last 60 s)", if app.sender() { "receivers" } else { "senders" }), gray)));
             }
-            for (i, it) in items.iter().enumerate() {
-                let sel = i == p.sel;
+            for it in &items {
+                let sel = sget(it, "id") == p.sel;
                 let base = if sel { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() };
                 let status = sget(it, "status");
                 let color = match status.as_str() { "paired" => Color::Green, "available" => Color::Yellow, "refused" => Color::Red, _ => Color::Gray };
@@ -1705,7 +1705,7 @@ mod tests {
     #[test]
     fn auto_switch_shows_when_the_sender_has_it() {
         let mut app = blank();
-        app.pairing = Some(Pairing { peers: Ok(serde_json::json!({})), sel: 0, confirm: None, unpair_one: None, last: Instant::now() });
+        app.pairing = Some(Pairing { peers: Ok(serde_json::json!({})), sel: String::new(), confirm: None, unpair_one: None, last: Instant::now() });
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         for (status, line) in [
             (serde_json::json!({ "role": "sender", "auto_switch": true }), Some("is gone: on ")),
@@ -1759,6 +1759,53 @@ mod tests {
         app.settle();
         app.poll();
         assert_eq!(app.current_default(), Some(0));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The receiver lists whoever it heard last first, each second anew: the mark stays with the device, not with the row.
+    #[test]
+    fn the_mark_stays_with_its_device() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("eta-tui-test-mark-{}.sock", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let l = UnixListener::bind(&path).unwrap();
+        let (list, said) = (std::sync::Arc::new(std::sync::Mutex::new("a b")), std::sync::Arc::new(std::sync::Mutex::new(String::new())));
+        let (li, sa) = (list.clone(), said.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                if line.starts_with("pair ") { sa.lock().unwrap().push_str(&line); }
+                let seen: Vec<Value> = li.lock().unwrap().split_whitespace().map(|id| serde_json::json!({ "id": id, "name": id, "status": "available" })).collect();
+                writeln!(s, "{}", serde_json::json!({ "ok": true, "seen": seen })).unwrap();
+            }
+        });
+        let mut app = blank();
+        app.socket = path.to_string_lossy().into();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut marked = |app: &App| {
+            t.draw(|f| draw_pairing(f, app, app.pairing.as_ref().unwrap())).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            s.split_once('▶').map(|(_, r)| r.trim()[..1].to_string())
+        };
+        app.open_pairing();
+        assert_eq!(marked(&app).as_deref(), Some("a"));
+        *list.lock().unwrap() = "b a";
+        app.refresh_peers();
+        assert_eq!(marked(&app).as_deref(), Some("a"));
+        app.key(KeyCode::Enter);
+        app.key(KeyCode::Up);
+        app.key(KeyCode::Enter);
+        assert_eq!(*said.lock().unwrap(), "pair a\npair b\n");
+        *list.lock().unwrap() = "a c";   // b left: its mark goes with it, and doesn't move to a device nobody chose
+        app.refresh_peers();
+        assert_eq!(marked(&app), None);
+        app.key(KeyCode::Enter);
+        assert_eq!(*said.lock().unwrap(), "pair a\npair b\n");
+        app.key(KeyCode::Down);
+        app.key(KeyCode::Down);
+        assert_eq!(marked(&app).as_deref(), Some("c"));
         std::fs::remove_file(&path).ok();
     }
 
