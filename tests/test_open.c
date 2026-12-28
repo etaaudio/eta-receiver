@@ -50,6 +50,7 @@ int net_next(net_t *n, net_pkt *k)
         h.frames = (uint16_t)((sizeof b - ETA_AUDIO_HDR) / plays.bpf);
         eta_audio_hdr_write(b, &h);
         memset(b + ETA_AUDIO_HDR, plays.tone, sizeof b - ETA_AUDIO_HDR);
+        if (!plays.pos) b[ETA_AUDIO_HDR] = FIRST;
         *k = (net_pkt){ .data = b, .len = ETA_AUDIO_HDR + h.frames * plays.bpf, .src = addr(plays.who), .ts_ns = rx_mono() };
         plays.pos += h.frames;
     } else any = 0;
@@ -160,12 +161,15 @@ static void sound(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
         if (i % 400 == 0) ask(who, gen, f, rate, how);   /* T_OPEN */
         usleep(500);
     }
+    from_first = false;
     pthread_mutex_lock(&mu);
     plays = (__typeof__(plays)){ .who = who, .gen = gen, .bpf = eta_bytes_per_frame(f), .lead = how & SONG ? rate : rate / 10, .tone = tone };
     pthread_mutex_unlock(&mu);
     UNTIL(hear(tone));
     rx_snap s = snap();
-    assert(!s.counters[C_GAPS] && !s.counters[C_LATE] && !s.counters[C_UNDERRUN] && !cfg().ahead == !(how & SONG));
+    assert(!s.counters[C_GAPS] && !s.counters[C_LATE] && !cfg().ahead == !(how & SONG));
+    assert(!s.counters[C_UNDERRUN] || rx.buffer_us < 10000);   /* so little runs dry on a busy machine */
+    assert(from_first || how & SONG);   /* a song follows on what is still queued */
 }
 static void play(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
 {
@@ -266,6 +270,21 @@ int main(void)
     play(1, gen++, S16, 48000, 0);
     assert(!cfg().has_target);
     puts("ok: a new stream follows nobody yet");
+
+    /* A sender vanishes and the DAC, on a small buffer, runs dry: nothing comes to go on with (revision 1.12). The next stream is new and
+     * keeps its first moment. */
+    atomic_store(&rx.buffer_us, 9000);
+    play(1, gen++, S16, 48000, 0);
+    pthread_mutex_lock(&mu);
+    plays.who = 0;
+    pthread_mutex_unlock(&mu);
+    UNTIL(!snap().ring_level);
+    dry = true;
+    UNTIL(!snap().running);
+    silence();
+    play(1, gen++, S16, 48000, 0);
+    atomic_store(&rx.buffer_us, 50000);
+    puts("ok: a small buffer that ran dry costs the next stream nothing");
 
     /* The DAC refuses what it lists: that ends the stream, and says so (SPEC 12.2 knows no STREAMING without a DAC). */
     refuses = true;

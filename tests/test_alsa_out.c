@@ -16,9 +16,11 @@ enum { FRAMES = 8192 };
 /* test_open.c: also S16 and 96 kHz (not card 2), a buffer of 40 ms as asked for, and cards that take their time to open, or refuse. They
  * play no more than 5 ms between two looks: a busy machine doesn't run them dry. Card 11 is card 1 plugged in again. */
 static bool wide;
-static _Atomic bool refuses;
+static _Atomic bool refuses, dry;             /* dry: runs dry at the next look */
 static _Atomic bool beside;                   /* another card came */
 static _Atomic bool plays_on[RX_MAX_DACS];   /* started, and not stopped since */
+enum { FIRST = 0xee };                        /* the first byte of a stream, in test_open.c */
+static _Atomic bool from_first;              /* the leader was given that */
 static _Atomic uint8_t heard[RX_MAX_DACS];   /* the first byte of what each was given last, but for silence */
 
 static bool there(snd_pcm_t *h) { return h->card == card; }
@@ -37,6 +39,7 @@ snd_pcm_state_t snd_pcm_state(snd_pcm_t *h) { return !there(h) ? SND_PCM_STATE_D
 snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *h)
 {
     snd_pcm_uframes_t q = queued(h);
+    if (dry && h->running) { dry = false; return -EPIPE; }
     return h->running && !q ? -EPIPE : (snd_pcm_sframes_t)(h->frames - q);
 }
 int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
@@ -69,6 +72,7 @@ snd_pcm_sframes_t snd_pcm_mmap_commit(snd_pcm_t *h, snd_pcm_uframes_t off, snd_p
     (void)off;
     h->written += n;
     if (n && h->mem[0]) heard[h->dev] = h->mem[0];
+    if (n && h->mem[0] == FIRST && !h->dev) from_first = true;
     return (snd_pcm_sframes_t)n;
 }
 int snd_pcm_htimestamp(snd_pcm_t *h, snd_pcm_uframes_t *av, snd_htimestamp_t *t) { (void)h; (void)av; (void)t; return -1; }
