@@ -271,6 +271,7 @@ const PAIR_NOTE: &str = "ids are device IDs (an address for older devices); with
 struct App {
     socket: String,
     status: Result<Value, String>,
+    was_sender: bool,             // the role in the last reply: it holds while none comes, as when the service starts again
     track: PlayTrack,
     started: Instant,
     level: VecDeque<u64>, // buffered / level ms x 10
@@ -321,10 +322,11 @@ impl App {
     }
 
     fn sender(&self) -> bool {
-        matches!(&self.status, Ok(v) if v.get("role").and_then(Value::as_str) == Some("sender"))
+        self.status.as_ref().map_or(self.was_sender, |v| v.get("role").and_then(Value::as_str) == Some("sender"))
     }
 
     fn poll(&mut self) {
+        self.was_sender = self.sender();
         self.status = command(&self.socket, "status");
         if let Ok(v) = &self.status {
             let (c, key) = (if self.sender() { "rx" } else { "counters" }, (self.buffer_us().0, self.cycle_us()));
@@ -396,6 +398,14 @@ impl App {
     /// eta play is running (the sender's status has a player object).
     fn playing(&self) -> bool {
         self.status.as_ref().ok().and_then(|v| v.get("player")).is_some_and(|p| !p.is_null())
+    }
+
+    /// The row that plays in the list this eta-tui sent. None: another program's list, as the count or the track's name says.
+    fn queue_row(&self, p: &Value) -> Option<usize> {
+        let row = (num(p, &["index"])? as usize).checked_sub(cfg!(target_os = "macos") as usize)?;   // etad counts from 1
+        let track = sget(p, "track");   // etad cuts a long one, maybe within a letter: "?"
+        let ours = num(p, &["count"])? as usize == self.queue.len() && self.queue.get(row)?.starts_with(track.trim_end_matches('?'));
+        ours.then_some(row)
     }
 
     fn open_pairing(&mut self) {
@@ -700,6 +710,7 @@ impl App {
         }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
+            _ if self.status.is_err() => {}   // not connected, as the screen says
             KeyCode::Char('i') if self.sender() => self.open_picker(),
             // eta play's controls (bit-perfect player), when it is playing
             KeyCode::Char(' ') if self.sender() && self.playing() => self.run("play toggle", "pause/resume"),
@@ -1112,9 +1123,8 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     }
 
     let pl = get(v, &["player"]).filter(|p| !p.is_null());
-    let count = pl.and_then(|p| num(p, &["count"])).unwrap_or(0.0) as usize;
-    if let (Some(p), true) = (pl, count > 0 && count == app.queue.len()) {   // the list this eta-tui sent
-        draw_playlist(f, spark, &app.queue, num(p, &["index"]).unwrap_or(0.0) as usize, sget(p, "error"));
+    if let Some((p, row)) = pl.and_then(|p| Some((p, app.queue_row(p)?))) {
+        draw_playlist(f, spark, &app.queue, row, sget(p, "error"));
     } else {
         let b: Vec<u64> = app.level.iter().copied().collect();
         f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
@@ -1528,6 +1538,7 @@ fn main() -> std::io::Result<()> {
     let mut app = App {
         socket,
         status: Err("not polled yet".into()),
+        was_sender: false,
         track: PlayTrack::default(),
         started: Instant::now(),
         level: VecDeque::new(),
@@ -1674,7 +1685,7 @@ mod tests {
 
     fn blank() -> App {
         App {
-            socket: String::new(), status: Err(String::new()), track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
+            socket: String::new(), status: Err(String::new()), was_sender: false, track: PlayTrack::default(), started: Instant::now(), level: VecDeque::new(), picker: None, outputs: None, buffer_pick: None,
             cycle_pick: None, default_pick: None, want_cycle: None, pairing: None, group_pick: None, unpair_confirm: false, msg: None, browser: None, last_dir: None, queue: Vec::new(),
         }
     }
@@ -1807,6 +1818,77 @@ mod tests {
         app.key(KeyCode::Down);
         assert_eq!(marked(&app).as_deref(), Some("c"));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Nothing answers while a sender's service starts again. What was opened before still goes to a sender, and no key does
+    /// anything until it is back.
+    #[test]
+    fn a_sender_that_starts_again_stays_one() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("eta-tui-test-again-{}.sock", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let l = UnixListener::bind(&path).unwrap();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sa = said.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                if line != "status\n" { sa.lock().unwrap().push_str(&line); }
+                writeln!(s, "{}", serde_json::json!({ "ok": true, "role": "sender", "buffer_ms": 20, "rx_outputs": [{ "id": "hw:1", "current": true }] })).unwrap();
+            }
+        });
+        let mut app = blank();
+        app.socket = path.to_string_lossy().into();
+        let away = |app: &mut App| {
+            let there = std::mem::replace(&mut app.socket, "/nowhere/eta.sock".into());
+            app.poll();
+            app.poll();
+            app.socket = there;   // back before the next poll
+            assert!(app.status.is_err());
+        };
+        app.poll();
+        for open in ['b', 'o'] {
+            app.key(KeyCode::Char(open));
+            away(&mut app);
+            app.key(KeyCode::Enter);
+        }
+        assert_eq!(*said.lock().unwrap(), "rx buffer 20\nrx output hw:1\n");
+        app.key(KeyCode::Char('u'));
+        away(&mut app);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(s.contains("Forget the paired receiver? The next receiver"), "{s}");
+        app.key(KeyCode::Char('n'));
+        for k in "sgfcdipobu".chars() { app.key(KeyCode::Char(k)); }
+        assert_eq!(*said.lock().unwrap(), "rx buffer 20\nrx output hw:1\n");
+        assert!(app.browser.is_none() && app.cycle_pick.is_none() && app.buffer_pick.is_none() && !app.unpair_confirm);
+        assert!(app.key(KeyCode::Char('q')));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Another program may play as many tracks as this eta-tui sent: its list isn't known, so none is shown.
+    #[test]
+    fn the_playlist_is_the_one_sent_from_here() {
+        let mut app = blank();
+        app.queue = vec!["01 one.flac".into(), "02 two.flac".into()];
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut shown = |i: usize, count: usize, track: &str| {
+            let index = i + cfg!(target_os = "macos") as usize;
+            app.status = Ok(serde_json::json!({ "role": "sender", "player": { "state": "playing", "track": track, "index": index, "count": count } }));
+            t.draw(|f| draw(f, &app)).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            assert_eq!(s.contains("Playlist (2 tracks)"), !s.contains("buffer, last 30 s"));
+            s.split_once('▶').map(|(_, r)| r.trim()[..14].to_string())
+        };
+        assert_eq!(shown(0, 2, "01 one.flac").as_deref(), Some("1  01 one.flac"));
+        assert_eq!(shown(1, 2, "02 two.flac").as_deref(), Some("2  02 two.flac"));
+        assert_eq!(shown(1, 2, "02 t?").as_deref(), Some("2  02 two.flac"));   // etad cuts a long name, maybe within a letter
+        assert_eq!(shown(0, 2, "Blue in Green.flac"), None);
+        assert_eq!(shown(1, 2, "01 one.flac"), None);
+        assert_eq!(shown(0, 3, "01 one.flac"), None);
     }
 
     #[test]

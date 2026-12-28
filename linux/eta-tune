@@ -68,6 +68,11 @@ else
     log "cpu $POLL's kernel threads weren't raised; eta-rx will refuse busy mode"
 fi
 
+# The sound card of the DAC eta-rx plays to: one chosen in eta-tui or a sender wins; of several, the first leads.
+DAC=$(cat "$S$(conf state_dir /var/lib/eta-rx)/output" 2>/dev/null)
+DAC=${DAC:-$(conf alsa_device hw:0)}
+card=$(echo "$DAC" | sed -n 's/^[^: ]*:\(CARD=\)\{0,1\}\([^, ]*\).*/\2/p')
+
 # 2c. usb_direct: a DAC that eta-rx drove itself when it crashed has no driver now, whatever the
 #     setting says today: give it back to snd-usb-audio, so it can be found by its card. Then, with
 #     the setting on, eta-rx (user eta) may open the USB device of the DAC it plays to, and of any
@@ -85,9 +90,6 @@ if [ "$(conf usb_direct off)" = on ] && [ "$(conf hog off)" = on ]; then
         echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:0101??:*", OWNER="eta"' > "$rule"
         step "USB DACs plugged in later for user eta" "${ETA_UDEVADM:-udevadm}" control --reload
     fi
-    dac=$(cat "$S$(conf state_dir /var/lib/eta-rx)/output" 2>/dev/null)   # chosen in eta-tui or a sender: wins
-    dac=${dac:-$(conf alsa_device hw:0)}
-    card=$(echo "$dac" | sed -n 's/^hw:\(CARD=\)\{0,1\}\([^, ]*\).*/\2/p')
     for c in "$S"/proc/asound/card*; do
         [ -r "$c/usbbus" ] || continue
         [ "${c##*/card}" = "$card" ] || [ "$(cat "$c/id" 2>/dev/null)" = "$card" ] || continue
@@ -123,8 +125,6 @@ for irq in $nic; do move_irq "$irq" "$IF"; done
 [ -n "$nic" ] || log "no interrupts found for $IF; leaving them where they are"
 # The DAC: its sound card's device, then up to the first parent with interrupts (the USB
 # controller for a USB DAC; a HAT has none of its own to move).
-DAC=$(conf alsa_device "")
-card=$(echo "$DAC" | sed -n 's/.*CARD=\([^,]*\).*/\1/p; s/^[a-z]*hw:\([0-9][0-9]*\).*/\1/p')
 dev=""
 for c in "$S"/sys/class/sound/card*; do
     [ -r "$c/id" ] || continue
