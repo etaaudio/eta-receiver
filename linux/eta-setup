@@ -471,18 +471,21 @@ setup_receiver() {
     fi
 
     mkdir -p "$(dirname "$CONF")"
+    new=$CONF
     if [ -e "$CONF" ]; then cp "$CONF" "$CONF.bak"
     else
+        new=$CONF.new   # its own name only when it is whole: first boot is over once that is there
         t=$(template eta-rx.conf eta-rx/eta-rx.conf)
         [ -n "$t" ] || die "can't find the eta-rx.conf template (is ETA installed?)"
-        cp "$t" "$CONF"
+        cp "$t" "$new"
     fi
-    set_key "$CONF" interface "$IFACE" '%s = %s'
-    set_key "$CONF" alsa_device "$DAC" '%s = %s'
-    set_key "$CONF" mode "$MODE" '%s = %s'
-    [ -n "$FAIR" ] && set_key "$CONF" fair_server_ns "$FAIR" '%s = %s'
-    set_key "$CONF" buffer_ms "$BUFFER" '%s = %s'
-    [ -n "${LABEL:-}" ] && set_key "$CONF" dac_label "$LABEL" '%s = %s'
+    set_key "$new" interface "$IFACE" '%s = %s'
+    set_key "$new" alsa_device "$DAC" '%s = %s'
+    set_key "$new" mode "$MODE" '%s = %s'
+    [ -n "$FAIR" ] && set_key "$new" fair_server_ns "$FAIR" '%s = %s'
+    set_key "$new" buffer_ms "$BUFFER" '%s = %s'
+    [ -n "${LABEL:-}" ] && set_key "$new" dac_label "$LABEL" '%s = %s'
+    [ "$new" = "$CONF" ] || { sync "$new"; mv "$new" "$CONF"; }
     echo
     if [ "$CONFIG_ONLY" = 1 ]; then
         echo "eta-receiver: wrote /etc/eta-rx.conf (interface $IFACE, DAC $DAC, mode $MODE); sudo eta-setup to change it"

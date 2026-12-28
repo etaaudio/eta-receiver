@@ -202,6 +202,17 @@ mkdir -p "$T/f8b/root/boot/firmware/config.txt.bak/config.txt"; : > "$T/f8b/root
 run f8b receiver --firstboot
 if echo "$OUT" | grep -q "would run: systemctl"; then echo "FAIL: reboots without the overlay"; fails=$((fails + 1)); else echo "ok: no reboot when the overlay can't be added"; fi
 
+# The power goes while the config is written: the next boot finds none, and writes it whole.
+machine f8c; port f8c eth0 wired 1 up; card f8c 0 DAC "USB-Audio - Some USB DAC" usb
+mkdir "$T/cut"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$*" in *"k=mode"*) kill -9 $PPID ;; esac\nexec %s "$@"\n' "$(command -v awk)" > "$T/cut/awk"; chmod +x "$T/cut/awk"
+PATH=$T/cut:$PATH run f8c receiver --firstboot
+[ ! -e "$T/f8c/root/etc/eta-rx.conf" ] && echo "ok: no half-written config" || { echo "FAIL: half a config, and first boot never runs again"; fails=$((fails + 1)); }
+run f8c receiver --firstboot
+expect "the next boot writes it whole" '^alsa_device = hw:CARD=DAC,DEV=0$' "$T/f8c/root/etc/eta-rx.conf"
+[ "$(ls "$T/f8c/root/etc")" = eta-rx.conf ] && echo "ok: nothing else left there" || { echo "FAIL: leftovers: $(ls "$T/f8c/root/etc")"; fails=$((fails + 1)); }
+
 machine f9; port f9 eth0 wired 1 up; card f9 0 sndrpihifiberry "RPi-simple - snd_rpi_hifiberry_digi"
 run f9 receiver --firstboot
 expect "firstboot picks an S/PDIF HAT" '^alsa_device = hw:CARD=sndrpihifiberry,DEV=0$' "$T/f9/root/etc/eta-rx.conf"
