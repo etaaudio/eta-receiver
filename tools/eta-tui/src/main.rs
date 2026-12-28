@@ -400,6 +400,14 @@ impl App {
         self.status.as_ref().ok().and_then(|v| v.get("player")).is_some_and(|p| !p.is_null())
     }
 
+    /// The row that plays in the list this eta-tui sent. None: another program's list, as the count or the track's name says.
+    fn queue_row(&self, p: &Value) -> Option<usize> {
+        let row = (num(p, &["index"])? as usize).checked_sub(cfg!(target_os = "macos") as usize)?;   // etad counts from 1
+        let track = sget(p, "track");   // etad cuts a long one, maybe within a letter: "?"
+        let ours = num(p, &["count"])? as usize == self.queue.len() && self.queue.get(row)?.starts_with(track.trim_end_matches('?'));
+        ours.then_some(row)
+    }
+
     fn open_pairing(&mut self) {
         self.pairing = Some(Pairing { peers: Err("loading".into()), sel: String::new(), confirm: None, unpair_one: None, last: Instant::now() });
         self.refresh_peers();
@@ -1115,9 +1123,8 @@ fn draw_sender(f: &mut Frame, app: &App, v: &Value) {
     }
 
     let pl = get(v, &["player"]).filter(|p| !p.is_null());
-    let count = pl.and_then(|p| num(p, &["count"])).unwrap_or(0.0) as usize;
-    if let (Some(p), true) = (pl, count > 0 && count == app.queue.len()) {   // the list this eta-tui sent
-        draw_playlist(f, spark, &app.queue, num(p, &["index"]).unwrap_or(0.0) as usize, sget(p, "error"));
+    if let Some((p, row)) = pl.and_then(|p| Some((p, app.queue_row(p)?))) {
+        draw_playlist(f, spark, &app.queue, row, sget(p, "error"));
     } else {
         let b: Vec<u64> = app.level.iter().copied().collect();
         f.render_widget(Sparkline::default().block(boxed("buffer, last 30 s")).data(&b[..]).style(Style::default().fg(Color::Cyan)), spark);
@@ -1860,6 +1867,28 @@ mod tests {
         assert!(app.browser.is_none() && app.cycle_pick.is_none() && app.buffer_pick.is_none() && !app.unpair_confirm);
         assert!(app.key(KeyCode::Char('q')));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Another program may play as many tracks as this eta-tui sent: its list isn't known, so none is shown.
+    #[test]
+    fn the_playlist_is_the_one_sent_from_here() {
+        let mut app = blank();
+        app.queue = vec!["01 one.flac".into(), "02 two.flac".into()];
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut shown = |i: usize, count: usize, track: &str| {
+            let index = i + cfg!(target_os = "macos") as usize;
+            app.status = Ok(serde_json::json!({ "role": "sender", "player": { "state": "playing", "track": track, "index": index, "count": count } }));
+            t.draw(|f| draw(f, &app)).unwrap();
+            let s: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            assert_eq!(s.contains("Playlist (2 tracks)"), !s.contains("buffer, last 30 s"));
+            s.split_once('▶').map(|(_, r)| r.trim()[..14].to_string())
+        };
+        assert_eq!(shown(0, 2, "01 one.flac").as_deref(), Some("1  01 one.flac"));
+        assert_eq!(shown(1, 2, "02 two.flac").as_deref(), Some("2  02 two.flac"));
+        assert_eq!(shown(1, 2, "02 t?").as_deref(), Some("2  02 two.flac"));   // etad cuts a long name, maybe within a letter
+        assert_eq!(shown(0, 2, "Blue in Green.flac"), None);
+        assert_eq!(shown(1, 2, "01 one.flac"), None);
+        assert_eq!(shown(0, 3, "01 one.flac"), None);
     }
 
     #[test]
