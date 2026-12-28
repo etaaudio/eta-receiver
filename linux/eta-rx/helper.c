@@ -684,7 +684,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         }
         break;
     case ETA_T_OPEN:
-        if (h.st == STREAMING && !active) {   /* one stream at a time */
+        if ((h.st == STREAMING || h.hold_n) && !active) {   /* one stream at a time; the held OPEN is the active sender's next one */
             if (!t.v[ETA_TAG_TAKEOVER] || pi < 0) {   /* the first sender to play keeps the DAC */
                 send_error(src, ETA_ERR_BUSY, "playing from another sender");
                 break;
@@ -697,7 +697,7 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             }
             /* SPEC 1.7: newest audio wins. End the stream as if its sender had sent CLOSE, and say why. */
             rx_cfg c = get_cfg();
-            set_cfg(true, false, c.gen, c.fmt, c.rate);
+            set_cfg(c.open, false, c.gen, c.fmt, c.rate);
             go(IDLE);
             rx_addr old = h.peer;
             *told(&old) = 0;   /* not rate-limited away: it would go on sending */

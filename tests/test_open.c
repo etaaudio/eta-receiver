@@ -382,8 +382,23 @@ int main(void)
     play(1, 702, S32, 96000, SONG);
     play(1, 703, S16, 48000, SONG);
     play(2, 703, S32, 96000, SONG | TAKEOVER);
-    end();
     puts("ok: after a song sent ahead");
+
+    /* Another sender waits for its turn and asks while the next song waits for that end: it isn't its turn. Unless it takes over. */
+    a_second();
+    forget();
+    ask(2, 704, S16, 48000, SONG);
+    ask(1, 800, S16, 48000, 0);
+    UNTIL(told(1, ETA_T_ERROR, ETA_ERR_BUSY));
+    sound(2, 704, S16, 48000, SONG);
+    a_second();
+    forget();
+    ask(2, 705, S16, 48000, SONG);
+    ask(1, 801, S32, 96000, TAKEOVER);
+    sound(1, 801, S32, 96000, TAKEOVER);
+    assert(told(2, ETA_T_ERROR, ETA_ERR_TAKEN_OVER));
+    end();
+    puts("ok: nobody else's turn between two songs");
 
     /* The DAC is unplugged while nothing plays: the senders hear it, and when it is back (SPEC 12.2). Held by the receiver or not. */
     begin(1);
