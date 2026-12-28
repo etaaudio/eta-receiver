@@ -3,21 +3,30 @@
  * SPDX-License-Identifier: MIT */
 #include <assert.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "../linux/eta-rx/alsa_out.c"
 
 static _Atomic int card = 1;              /* 0: unplugged; another number: plugged in again */
 static _Atomic int opened, closed;
-struct _snd_pcm { int card; bool running; uint64_t t0; snd_pcm_uframes_t written, last; uint32_t rate; uint8_t *mem; snd_pcm_channel_area_t ar[2]; };
+struct _snd_pcm { int card, dev; bool running; uint64_t t0, looked; snd_pcm_uframes_t written, last, frames; uint32_t rate, width; uint8_t *mem; snd_pcm_channel_area_t ar[2]; };
 struct _snd_pcm_hw_params { unsigned rate; };
 struct _snd_pcm_sw_params { int x; };
 struct _snd_pcm_info { int x; };
 enum { FRAMES = 8192 };
+/* test_open.c: also S16 and 96 kHz, a buffer of 40 ms as asked for, and cards that take their time to open, or refuse. They play no more
+ * than 5 ms between two looks: a busy machine doesn't run them dry. */
+static bool wide;
+static _Atomic bool refuses;
+static _Atomic uint8_t heard[RX_MAX_DACS];   /* the first byte of what each was given last, but for silence */
 
 static bool there(snd_pcm_t *h) { return h->card == card; }
 static snd_pcm_uframes_t queued(snd_pcm_t *h)
 {
     if (there(h)) {
-        uint64_t n = h->running ? (rx_mono() - h->t0) * h->rate / 1000000000ull : 0;
+        uint64_t t = rx_mono(), n;
+        if (wide && t - h->looked > 5000000) h->t0 += t - h->looked - 5000000;
+        h->looked = t;
+        n = h->running ? (t - h->t0) * h->rate / 1000000000ull : 0;
         h->last = n < h->written ? h->written - (snd_pcm_uframes_t)n : 0;
     }
     return h->last;
@@ -26,48 +35,64 @@ snd_pcm_state_t snd_pcm_state(snd_pcm_t *h) { return !there(h) ? SND_PCM_STATE_D
 snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *h)
 {
     snd_pcm_uframes_t q = queued(h);
-    return h->running && !q ? -EPIPE : (snd_pcm_sframes_t)(FRAMES - q);
+    return h->running && !q ? -EPIPE : (snd_pcm_sframes_t)(h->frames - q);
 }
 int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
 {
-    (void)n; (void)s; (void)m;
+    (void)s; (void)m;
     if (!card) return -ENODEV;
     *h = calloc(1, sizeof **h);
     (*h)->card = card;
-    (*h)->mem = calloc(FRAMES, 8);
-    for (unsigned i = 0; i < 2; i++) (*h)->ar[i] = (snd_pcm_channel_area_t){ (*h)->mem, i * 32, 64 };
+    (*h)->dev = atoi(n + 3);   /* "hw:1" */
+    (*h)->width = 4;
+    (*h)->frames = FRAMES;
+    if (wide) usleep(3000);
     opened++;
     return 0;
 }
 int snd_pcm_close(snd_pcm_t *h) { free(h->mem); free(h); closed++; return 0; }
-int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = true; h->t0 = rx_mono(); return 0; }
+int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = true; h->t0 = h->looked = rx_mono(); return 0; }
 int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = false; h->written = 0; return 0; }
 int snd_pcm_prepare(snd_pcm_t *h) { return there(h) ? 0 : -ENODEV; }
 int snd_pcm_mmap_begin(snd_pcm_t *h, const snd_pcm_channel_area_t **ar, snd_pcm_uframes_t *off, snd_pcm_uframes_t *n)
 {
     if (!there(h)) return -ENODEV;
-    if (*n > FRAMES - queued(h)) *n = FRAMES - queued(h);
+    if (*n > h->frames - queued(h)) *n = h->frames - queued(h);
     *ar = h->ar;
     *off = 0;
     return 0;
 }
-snd_pcm_sframes_t snd_pcm_mmap_commit(snd_pcm_t *h, snd_pcm_uframes_t off, snd_pcm_uframes_t n) { (void)off; h->written += n; return (snd_pcm_sframes_t)n; }
+snd_pcm_sframes_t snd_pcm_mmap_commit(snd_pcm_t *h, snd_pcm_uframes_t off, snd_pcm_uframes_t n)
+{
+    (void)off;
+    h->written += n;
+    if (n && h->mem[0]) heard[h->dev] = h->mem[0];
+    return (snd_pcm_sframes_t)n;
+}
 int snd_pcm_htimestamp(snd_pcm_t *h, snd_pcm_uframes_t *av, snd_htimestamp_t *t) { (void)h; (void)av; (void)t; return -1; }
-/* 48 kHz S32 only; the rest always works */
+/* 48 kHz S32 only, unless wide; the rest always works */
 size_t snd_pcm_hw_params_sizeof(void) { return sizeof(snd_pcm_hw_params_t); }
 size_t snd_pcm_sw_params_sizeof(void) { return sizeof(snd_pcm_sw_params_t); }
 size_t snd_pcm_info_sizeof(void) { return sizeof(snd_pcm_info_t); }
 int snd_pcm_hw_params_any(snd_pcm_t *h, snd_pcm_hw_params_t *p) { (void)p; return there(h) ? 0 : -ENODEV; }
 int snd_pcm_hw_params_set_rate_resample(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned v) { (void)h; (void)p; (void)v; return 0; }
 int snd_pcm_hw_params_set_access(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_access_t v) { (void)h; (void)p; (void)v; return 0; }
-int snd_pcm_hw_params_set_format(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_format_t f) { (void)h; (void)p; return f == SND_PCM_FORMAT_S32_LE ? 0 : -EINVAL; }
+int snd_pcm_hw_params_set_format(snd_pcm_t *h, snd_pcm_hw_params_t *p, snd_pcm_format_t f) { (void)p; h->width = f == SND_PCM_FORMAT_S16_LE ? 2 : 4; return f == SND_PCM_FORMAT_S32_LE || (wide && f == SND_PCM_FORMAT_S16_LE) ? 0 : -EINVAL; }
 int snd_pcm_hw_params_set_channels(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned v) { (void)h; (void)p; (void)v; return 0; }
-int snd_pcm_hw_params_test_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)h; (void)p; (void)d; return r == 48000 ? 0 : -EINVAL; }
-int snd_pcm_hw_params_set_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)p; (void)d; h->rate = r; return 0; }
+int snd_pcm_hw_params_test_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)h; (void)p; (void)d; return r == 48000 || (wide && r == 96000) ? 0 : -EINVAL; }
+int snd_pcm_hw_params_set_rate(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned r, int d) { (void)d; h->rate = p->rate = r; return 0; }
 int snd_pcm_hw_params_set_period_time_near(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned *v, int *d) { (void)h; (void)p; (void)v; (void)d; return 0; }
 int snd_pcm_hw_params_set_buffer_time_near(snd_pcm_t *h, snd_pcm_hw_params_t *p, unsigned *v, int *d) { (void)h; (void)p; (void)v; (void)d; return 0; }
-int snd_pcm_hw_params(snd_pcm_t *h, snd_pcm_hw_params_t *p) { (void)h; (void)p; return 0; }
-int snd_pcm_hw_params_get_buffer_size(const snd_pcm_hw_params_t *p, snd_pcm_uframes_t *v) { (void)p; *v = FRAMES; return 0; }
+int snd_pcm_hw_params(snd_pcm_t *h, snd_pcm_hw_params_t *p)
+{
+    (void)p;
+    if (refuses) return -EINVAL;
+    if (wide) h->frames = h->rate / 25;
+    h->mem = calloc(h->frames, h->width * 2);
+    for (unsigned i = 0; i < 2; i++) h->ar[i] = (snd_pcm_channel_area_t){ h->mem, i * h->width * 8, h->width * 16 };
+    return 0;
+}
+int snd_pcm_hw_params_get_buffer_size(const snd_pcm_hw_params_t *p, snd_pcm_uframes_t *v) { *v = wide ? p->rate / 25 : FRAMES; return 0; }
 int snd_pcm_sw_params_current(snd_pcm_t *h, snd_pcm_sw_params_t *p) { (void)h; (void)p; return 0; }
 int snd_pcm_sw_params_get_boundary(const snd_pcm_sw_params_t *p, snd_pcm_uframes_t *v) { (void)p; *v = 1u << 30; return 0; }
 int snd_pcm_sw_params_set_start_threshold(snd_pcm_t *h, snd_pcm_sw_params_t *p, snd_pcm_uframes_t v) { (void)h; (void)p; (void)v; return 0; }

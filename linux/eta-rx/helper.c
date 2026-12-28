@@ -132,6 +132,7 @@ static void set_cfg(bool open, bool accepting, uint16_t gen, eta_format f, uint3
 {
     pthread_mutex_lock(&rx.cfg_mu);
     if (rx.cfg.accepting && !accepting) h.song_end = rx_mono();
+    if (!open || !accepting || gen != rx.cfg.gen) rx.cfg.has_target = false;   /* a SYNC target is per stream */
     rx.cfg.open = open;
     rx.cfg.accepting = accepting;
     rx.cfg.gen = gen;
@@ -139,7 +140,6 @@ static void set_cfg(bool open, bool accepting, uint16_t gen, eta_format f, uint3
     rx.cfg.rate = rate;
     rx.cfg.paired = h.paired;
     rx.cfg.peer = h.peer;
-    if (!open || !accepting || gen != rx.cfg.gen) rx.cfg.has_target = false;   /* a SYNC target is per stream */
     rx.cfg.seq++;
     pthread_mutex_unlock(&rx.cfg_mu);
 }
@@ -465,6 +465,28 @@ static void heard_hello(int i, const rx_addr *src, const uint8_t *id, const uint
     }
 }
 
+static void stop_stream(void)
+{
+    rx_cfg c = get_cfg();
+    if (c.open) set_cfg(false, false, c.gen, c.fmt, c.rate);
+}
+
+/* The polling thread has the latest settings, and no song's last 5 ms still play. */
+static bool settled(void) { return !song_on() && get_snap().cfg_seq == get_cfg().seq; }
+
+/* Ends the stream. True once the polling thread is out of it: it writes frames of the stream's size to the DACs, so only then may
+ * they open in another format. That takes a cycle; 100 ms at most. */
+static bool let_go(void)
+{
+    if (!song_on()) stop_stream(); else if (h.st == STREAMING) end_stream_idle();
+    if (h.st == STREAMING) go(IDLE);
+    for (int w = 0; w < 100 && !settled(); w++) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return settled();
+}
+
 /* The DAC is gone, or another program on this machine (AirPlay, Roon...) has it (SPEC 12.2: DAC lost).
  * The main loop looks for it every second and sends CAPS when it is back: senders wait for that. */
 static void dac_lost(void)
@@ -478,7 +500,7 @@ static void dac_lost(void)
     caps_to_all();
 }
 
-static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch)   /* false: once more when the song before has ended */
+static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch)   /* false: once more when the stream before has ended */
 {
     if (!t->v[ETA_TAG_GENERATION] || t->n[ETA_TAG_GENERATION] != 2 || !t->v[ETA_TAG_FORMAT] || t->n[ETA_TAG_FORMAT] != 1 ||
         !t->v[ETA_TAG_RATE] || t->n[ETA_TAG_RATE] != 4 || !t->v[ETA_TAG_MAX_PACKET] || t->n[ETA_TAG_MAX_PACKET] != 2 ||
@@ -506,6 +528,7 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
         if (c.accepting) end_stream_idle();
         return false;
     }
+    if (!let_go()) return false;
     int e = rx.sink->open(0, f, rate);
     h.dac_open = e == 0;
     if (e) {
@@ -904,12 +927,6 @@ static int build_peers(char *o, size_t cap)
     return (int)n;
 }
 
-static void stop_stream(void)
-{
-    rx_cfg c = get_cfg();
-    if (c.open) set_cfg(false, false, c.gen, c.fmt, c.rate);
-}
-
 static int ok_reply(char *o, size_t cap, const char *err)
 {
     return err ? snprintf(o, cap, "{\"ok\":false,\"error\":\"%s\"}\n", err) : snprintf(o, cap, "{\"ok\":true}\n");
@@ -964,12 +981,7 @@ static const char *apply_output(char ids[][64], int n)
         if (i == k) return "unknown output (see outputs)";
         for (int m = 0; m < j; m++) if (!strcmp(ids[m], ids[j])) return "an output is listed twice";
     }
-    if (song_on() && h.st == STREAMING) end_stream_idle(); else if (!song_on()) stop_stream();
-    for (int w = 0; w < 100 && (song_on() || get_snap().cfg_seq != get_cfg().seq); w++) {   /* let the polling thread let go first */
-        struct timespec ts = { 0, 1000000 };
-        nanosleep(&ts, NULL);
-    }
-    if (h.st == STREAMING) go(IDLE);
+    let_go();
     release_dacs();
     char line[RX_MAX_DACS * 64] = "";
     for (int j = 0; j < n; j++) {
@@ -1243,7 +1255,7 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             fprintf(stderr, "eta-rx: no SYNC for 2 s; no longer following a group leader\n");
             set_target(false, 0);
         }
-        if (h.hold_n && !song_on()) {   /* the song before has ended: now the next */
+        if (h.hold_n && settled()) {   /* the stream before has ended: now the next */
             uint8_t b[sizeof h.hold];
             size_t n = h.hold_n;
             h.hold_n = 0;
