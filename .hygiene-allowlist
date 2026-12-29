@@ -1,0 +1,4 @@
+# Made-up MACs in comments, tests and mock data; none is a real device.
+:aa:bb:cc:dd:ee:ff$
+^(tests|tools/eta-tui)/.*:02:00:00:00:00:[0-9a-f]{2}$
+^tools/eta-tui/mock_status\.py:[0-9]+:(3c:06:30:aa:bb:cc|d8:3a:dd:11:22:33|2c:cf:67:44:55:66)$
