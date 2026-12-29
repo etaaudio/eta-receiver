@@ -4,3 +4,6 @@
 [submodule "eta-usb"]
 	path = eta-usb
 	url = https://github.com/etaaudio/eta-usb
+[submodule "tools/eta-tui"]
+	path = tools/eta-tui
+	url = https://github.com/etaaudio/eta-tui
