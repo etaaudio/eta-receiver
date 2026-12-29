@@ -3,12 +3,14 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 WERROR  ?= -Werror   # distribution builds: make WERROR= (newer compilers add warnings)
 COMMON  := ../eta-protocol/common
+THIRD   := ../eta-protocol/third_party
 USB     := ../eta-usb
 # ETA's own flags stay apart from CFLAGS, so `make CFLAGS=...` (Gentoo, distro builds) only adds optimisation flags
-ETA_FLAGS := -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I$(COMMON) -I$(USB)
+ETA_FLAGS := -std=c11 -Wall -Wextra $(WERROR) -D_GNU_SOURCE -I$(COMMON) -I$(USB) -I$(THIRD)/monocypher -I$(THIRD)/sha-2
 
 RX_SRC := $(wildcard eta-rx/*.c) \
-          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c $(COMMON)/eta_sync.c $(USB)/usb_dac.c
+          $(COMMON)/eta_proto.c $(COMMON)/eta_histo.c $(COMMON)/eta_conf.c $(COMMON)/eta_testsignal.c $(COMMON)/eta_timeline.c $(COMMON)/eta_sync.c $(USB)/usb_dac.c \
+          $(COMMON)/eta_update.c $(THIRD)/monocypher/monocypher.c $(THIRD)/monocypher/monocypher-ed25519.c $(THIRD)/sha-2/sha-256.c
 
 # DNS-SD (SPEC 2.6): libdns_sd.so.1 (Avahi's compat layer) is loaded at run time, so it is no build dependency.
 RX_LIBS := -ldl

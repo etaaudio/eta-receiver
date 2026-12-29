@@ -61,6 +61,21 @@ and then
 files in
 .IR /sys/class/net/ <name>.
 .TP
+.BR update_system ", " update_key ", " update_file ", " update_command
+For a whole system that ETA is part of, such as ODE: paired senders may send it a new version of itself, signed.
+Set by that system, all four together: its name, board and version
+.RB ( "ode-os rpi4 2.5.0" );
+the Ed25519 public key as 64 hex digits; where the file is stored, which user eta must be able to write; and the command that installs it.
+The command must check the file itself. It exits with 0 once the new version is written and the system is about to restart, otherwise with the reason
+.RB ( ETA_UPD_E... ,
+2 to 12).
+While
+.IR update_file .trial
+exists, the running version is on trial: no updates, and senders hear that it isn't kept yet.
+Off while
+.B remote_control
+is off, and by default.
+.TP
 .B fair_server_ns
 Kernel 6.12 and later: fair-server runtime on
 .BR poll_cpu ,
