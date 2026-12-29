@@ -2,71 +2,28 @@ name: Update parts
 
 # Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
 # A project that keeps main for stable releases names its working branch in the repository variable UPDATE_BRANCH.
-# The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS), so one
-# change travels up by itself. It needs from the project: ci.yml with `workflow_call` and its `ref` input. If there is a
-# beta.yml, it is started after an update with `run`, this run's number: the image the tests built is in its artifacts.
-# ponytail: looks once an hour, because a repository can't start another one's workflows without a secret key.
-# ponytail: trusts that a part's main is tested: changes get there by pull request, or by this.
+# The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS); the
+# steps are eta-protocol's parts-look.yml and parts-land.yml. It needs from the project: ci.yml with `workflow_call`
+# and its `ref` input. If there is a beta.yml, it is started after an update with `run`, this run's number.
+# A part wakes this as soon as its main moves (eta-protocol's parts-wake.yml); the hourly look stays for when it can't.
 on:
   schedule: [{ cron: '17 * * * *' }]
-  workflow_dispatch:   # also tries again an update that failed
+  workflow_dispatch:   # by hand: also tries again an update that failed
+    inputs:
+      woken: { type: string, description: "Set by a part's parts-wake.yml: an update that failed isn't tried again" }
+      dry-run: { type: boolean, description: "Only show what would be updated: nothing is pushed" }
 
 permissions:
   contents: write
   actions: write   # start beta.yml
 
-concurrency: update-parts
-
-env:
-  BRANCH: ${{ vars.UPDATE_BRANCH || 'main' }}
+concurrency: update-parts   # one at a time; of the wakes that wait, only the newest runs
 
 jobs:
   look:
-    name: Look for newer parts
-    runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.look.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v5
-        with: { submodules: recursive, fetch-depth: 0, ref: '${{ env.BRANCH }}' }
-      - id: look
-        run: |
-          msg=""
-          for p in $(git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2); do
-            git -C "$p" fetch -q origin main
-            old=$(git -C "$p" rev-parse HEAD) new=$(git -C "$p" rev-parse FETCH_HEAD)
-            [ "$old" != "$new" ] || continue
-            git -C "$p" merge-base --is-ancestor "$old" "$new" || { echo "$p: linked to a commit that isn't in its main; left alone"; continue; }
-            msg="$msg$p $(git -C "$p" rev-parse --short "$new"):
-          $(git -C "$p" fetch -q --unshallow 2>/dev/null; git -C "$p" log --format='- %s' "$old..$new")
-
-          "
-            git -C "$p" checkout -q "$new" && git -C "$p" submodule -q update --init --recursive
-            git add "$p"
-          done
-          [ -n "$msg" ] || { echo "Every part is up to date."; exit 0; }
-          # One release number for all ETA projects (ETA's docs/RELEASES.md): it comes up with eta-protocol's VERSION.
-          # A higher last digit of this project's own stays. ETA, where a release starts, sets its own by hand.
-          if [ -e VERSION ] && [ "${GITHUB_REPOSITORY#*/}" != ETA ]; then
-            all=$(find . -path '*/eta-protocol/VERSION' | head -n 1 | xargs cat | cut -d. -f1,2) own=$(cut -d. -f1,2 VERSION)
-            [ "$(printf '%s\n' "$all" "$own" | sort -V | tail -n 1)" = "$own" ] || { echo "$all.0" > VERSION; git add VERSION; msg="${msg}Next release: $all.0"; }
-          fi
-          # ETA links to two parts that must carry the same protocol: until both have it, wait.
-          [ ! -e packaging/check-parts.sh ] || sh packaging/check-parts.sh || { echo "The parts are not in step yet."; exit 0; }
-          # An update that failed stays on update-parts, one that waits for the owner's Mac on update-parts-mac:
-          # the same one is not tried every hour.
-          for b in update-parts update-parts-mac; do
-            if [ "$GITHUB_EVENT_NAME" = schedule ] && git fetch -q origin $b 2>/dev/null \
-              && [ "$(git rev-parse FETCH_HEAD^{tree} FETCH_HEAD^)" = "$(git write-tree; git rev-parse HEAD)" ]; then
-              echo "This update is already on $b. Run this workflow by hand to try it again."; exit 0
-            fi
-          done
-          git config user.name "ETA Audio"
-          git config user.email 361787505+etaaudio@users.noreply.github.com
-          git commit -q -m "Update parts" -m "$msg"
-          git push -q -f origin HEAD:refs/heads/update-parts
-          git log -1 --format=%B
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    uses: etaaudio/eta-protocol/.github/workflows/parts-look.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    with:
+      branch: ${{ vars.UPDATE_BRANCH || 'main' }}
 
   test:
     needs: look
@@ -77,33 +34,16 @@ jobs:
       ref: ${{ needs.look.outputs.sha }}
 
   land:
-    name: Move the branch
     needs: [look, test]
     if: always() && needs.look.outputs.sha
-    runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      SHA: ${{ needs.look.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v5
-        with: { ref: '${{ needs.look.outputs.sha }}', fetch-depth: 0 }
-      - if: needs.test.result == 'success'
-        run: |
-          if [ -e tests/mac.sh ]; then   # main moves once the Mac tests passed too: our own Mac's, or mac-backup.yml's
-            git push -q -f origin "$SHA:refs/heads/update-parts-mac"; git push -q origin :refs/heads/update-parts
-            echo "Every test but the Mac's passed: waiting for that."; exit 0
-          fi
-          git push origin "$SHA:refs/heads/$BRANCH"   # refused if it moved meanwhile: the next hour tries again
-          git push -q origin :refs/heads/update-parts
-          [ ! -e .github/workflows/beta.yml ] || gh workflow run beta.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID"
-      - if: needs.test.result != 'success'
-        run: |
-          # No free runner is not a failed test: forget the attempt, so the next hour tries again.
-          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --paginate -q '.jobs[]|select(.name|startswith("test / "))|"\(.conclusion) \(.name)"')
-          failed=$(echo "$jobs" | grep '^failure ' || true)
-          if [ -z "$failed" ]; then
-            git push -q origin :refs/heads/update-parts
-            exit 0
-          fi
-          echo "$BRANCH stays as it is. Failed: $failed"
-          exit 1
+    uses: etaaudio/eta-protocol/.github/workflows/parts-land.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    with:
+      branch: ${{ vars.UPDATE_BRANCH || 'main' }}
+      sha: ${{ needs.look.outputs.sha }}
+      test: ${{ needs.test.result }}
+
+  wake:   # a push by github.token starts no workflow, so the projects that link this one are woken here
+    needs: land
+    if: needs.land.outputs.moved == 'true'
+    uses: etaaudio/eta-protocol/.github/workflows/parts-wake.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    secrets: inherit
