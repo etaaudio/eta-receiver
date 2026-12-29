@@ -1887,7 +1887,7 @@ mod tests {
         assert_eq!(shown(0, 2, "01 one.flac").as_deref(), Some("1  01 one.flac"));
         assert_eq!(shown(1, 2, "02 two.flac").as_deref(), Some("2  02 two.flac"));
         assert_eq!(shown(1, 2, "02 t?").as_deref(), Some("2  02 two.flac"));   // etad cuts a long name, maybe within a letter
-        assert_eq!(shown(0, 2, "Blue in Green.flac"), None);
+        assert_eq!(shown(0, 2, "Blue Shift.flac"), None);
         assert_eq!(shown(1, 2, "01 one.flac"), None);
         assert_eq!(shown(0, 3, "01 one.flac"), None);
     }

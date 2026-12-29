@@ -129,7 +129,7 @@ def sender_status():
         "receiver": "eta-rx", "dac": "USB Audio DAC",
         "device_format": "S24_3", "rate": 96000, "io_running": True, "playing": True, "bit_perfect": True,
         "cycle_us": 500, "cycle_setting_us": 500, "buffer_ms": 50,
-        "player": {"state": "playing", "track": "03 - Blue in Green.flac", "index": 3, "count": 9, "format": "S24_3",
+        "player": {"state": "playing", "track": "03 - Blue Shift.flac", "index": 3, "count": 9, "format": "S24_3",
                    "rate": 96000, "position_s": round(61.2 + t, 1), "duration_s": 337.0, "bit_perfect": True},
         "rx_outputs": [{"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "current": True, "leader": True},
                        {"id": "hw:CARD=Headphones,DEV=0", "name": "bcm2835 Headphones", "current": False}],
