@@ -1,0 +1,13 @@
+name: Wake the projects that link this one
+
+# When main moves, the projects that link this one look for newer parts at once (eta-protocol's parts-wake.yml).
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  wake:
+    uses: etaaudio/eta-protocol/.github/workflows/parts-wake.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    secrets: inherit
