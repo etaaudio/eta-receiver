@@ -1,0 +1,17 @@
+name: Hygiene
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    uses: etaaudio/eta-protocol/.github/workflows/hygiene-check.yml@46561ab1a0257f41d22fa8458eb4bda9adbba51c
+    with:
+      check_version: true
+    secrets: inherit
