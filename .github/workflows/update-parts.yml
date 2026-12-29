@@ -1,6 +1,6 @@
 name: Update parts
 
-# Takes newer versions of the repositories this one links to, tests them, and moves main only when every test passes.
+# Takes newer versions of the repositories this one links to, then opens a pull request and merges it with a merge commit once the required checks pass.
 # A project that keeps main for stable releases names its working branch in the repository variable UPDATE_BRANCH.
 # The same file in every ETA project (eta-protocol > eta-sender, eta-receiver > ETA, BAE Sender, ODE, Lyte OS); the
 # steps are eta-protocol's parts-look.yml and parts-land.yml. It needs from the project: ci.yml with `workflow_call`
@@ -21,29 +21,16 @@ concurrency: update-parts   # one at a time; of the wakes that wait, only the ne
 
 jobs:
   look:
-    uses: etaaudio/eta-protocol/.github/workflows/parts-look.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    uses: etaaudio/eta-protocol/.github/workflows/parts-look.yml@893cb6eeae2e96babb2fd65dc7f7296db9c1ca79
     with:
       branch: ${{ vars.UPDATE_BRANCH || 'main' }}
 
-  test:
+  land:
     needs: look
     if: needs.look.outputs.sha
-    permissions: { contents: read, statuses: write }   # ci.yml's Mac job asks for it, though it doesn't run here
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.look.outputs.sha }}
-
-  land:
-    needs: [look, test]
-    if: always() && needs.look.outputs.sha
-    uses: etaaudio/eta-protocol/.github/workflows/parts-land.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
+    uses: etaaudio/eta-protocol/.github/workflows/parts-land.yml@893cb6eeae2e96babb2fd65dc7f7296db9c1ca79
     with:
       branch: ${{ vars.UPDATE_BRANCH || 'main' }}
       sha: ${{ needs.look.outputs.sha }}
-      test: ${{ needs.test.result }}
-
-  wake:   # a push by github.token starts no workflow, so the projects that link this one are woken here
-    needs: land
-    if: needs.land.outputs.moved == 'true'
-    uses: etaaudio/eta-protocol/.github/workflows/parts-wake.yml@ebad59bc808de4a0cac52946c5b40991f28c9f2e
-    secrets: inherit
+    secrets:
+      PARTS_APP_KEY: ${{ secrets.PARTS_APP_KEY }}
