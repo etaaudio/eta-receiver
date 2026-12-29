@@ -77,6 +77,12 @@ void        rx_peers_del(rx_peers *t, int i);
 size_t      rx_peers_format(const rx_peers *t, char *buf, size_t cap);   /* the pairing file */
 void        rx_peers_parse(rx_peers *t, const char *buf, size_t len);
 
+/* ---- update.c: a new version for this system from a paired sender (SPEC 7.5), helper thread only ---- */
+bool        update_init(const char *system, const char *key, const char *path, const char *command);   /* the config's; false: no updates */
+const char *update_says(void);           /* for CAPS: "ode-os 2.5.0", or "" */
+bool        update_busy(uint64_t now);   /* one is under way: no music */
+bool        update_message(const uint8_t who[ETA_DEVID_LEN], bool playing, const uint8_t *b, size_t n, uint64_t now, uint8_t is[2], uint32_t *place);
+
 /* ---- dnssd.c: DNS-SD announcement (SPEC 2.6), helper thread only ---- */
 /* (Re)register when anything changed; retries after errors. A no-op when libdns_sd.so.1 isn't installed. */
 void dnssd_announce(const char *name, const char *ifname, const uint8_t id[ETA_DEVID_LEN], bool udp, bool raw);
@@ -229,6 +235,7 @@ typedef struct {
 extern const char *ahead_meminfo;
 void     ahead_alloc(void);            /* once, after mlockall */
 uint64_t ahead_room(void);             /* helper: bytes a song may take now */
+uint64_t ahead_free(void);             /* helper: memory no program uses, that of the last song included */
 void     ahead_mind(bool playing);     /* helper: looks at the memory, or gives it back a piece at a time */
 void     ahead_open(ring_t *r, eta_format f, uint32_t rate, uint32_t cap, verify_t *v, uint64_t now);   /* poll, from here on */
 int      ahead_put(uint64_t pos, const uint8_t *s, uint32_t frames, uint64_t now);

@@ -53,9 +53,11 @@ static uint64_t mem_free(void)
     return kb << 10;
 }
 
+uint64_t ahead_free(void) { return mem_free() + atomic_load(&used); }
+
 uint64_t ahead_room(void)   /* bytes a song may take */
 {
-    uint64_t n = mem ? mem_free() + atomic_load(&used) : 0;
+    uint64_t n = mem ? ahead_free() : 0;
     n = n > KEEP_FREE ? n - KEEP_FREE : 0;
     return n < size ? n : size;
 }

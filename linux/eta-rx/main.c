@@ -25,7 +25,7 @@ uint64_t rx_mono(void)
 static volatile int stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
-enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_USB, K_PAIRALL, K_COLLECT, K_N };
+enum { K_IFACE, K_NAME, K_ALSA, K_MODE, K_POLL_CPU, K_IRQ_CPU, K_FAIR, K_SIM_PPM, K_STATE_DIR, K_DNSSD, K_BUFFER, K_REMOTE, K_LABEL, K_DACLAT, K_QUIET, K_HOG, K_USB, K_PAIRALL, K_COLLECT, K_UPSYS, K_UPKEY, K_UPFILE, K_UPCMD, K_N };
 static eta_conf_kv conf[K_N] = {
     [K_IFACE] = { "interface", "", NULL },       [K_NAME] = { "name", "", NULL },
     [K_ALSA] = { "alsa_device", "", "hw:0" },    [K_MODE] = { "mode", "", "busy" },
@@ -41,6 +41,8 @@ static eta_conf_kv conf[K_N] = {
     [K_HOG] = { "hog", "", "off" },   /* on: keep the DAC open between streams, so no other player can take it */
     [K_USB] = { "usb_direct", "", "off" },   /* experimental, with hog: drive a USB DAC without ALSA (usb_out.c) */
     [K_COLLECT] = { "net_collect", "", "off" },   /* busy mode: the polling thread empties the network adapter itself (net.c) */
+    [K_UPSYS] = { "update_system", "", "" },   /* SPEC 7.5: these four are for the system ETA is part of (update.c) */
+    [K_UPKEY] = { "update_key", "", "" },     [K_UPFILE] = { "update_file", "", "" },     [K_UPCMD] = { "update_command", "", "" },
     [K_QUIET] = { "dac_quiet_start", "", "on" },   /* revision 1.10: follower DACs start on 100 ms of silence */   /* the DAC's name for senders, e.g. the DAC behind an S/PDIF output */
 };
 
@@ -292,6 +294,7 @@ int main(int argc, char **argv)
     if (collects && !(collects = rx.busy && rx.net.udp_fd >= 0 && !pthread_create(&collect, NULL, net_collect_main, (void *)rx.ifname)))
         fprintf(stderr, "eta-rx: net_collect needs busy mode and UDP; the network keeps its interrupts\n");
     net_drop_admin();
+    if (rx.remote_control) update_init(conf[K_UPSYS].value, conf[K_UPKEY].value, conf[K_UPFILE].value, conf[K_UPCMD].value);
     int code = helper_run(conf[K_NAME].value, conf[K_STATE_DIR].value, seconds, sock, &stop);
     atomic_store(&rx.quit, true);
     pthread_join(poll, NULL);

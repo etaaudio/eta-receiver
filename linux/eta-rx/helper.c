@@ -6,6 +6,7 @@
 #include "rx.h"
 #include "eta_conf.h"
 #include "eta_timeline.h"
+#include "eta_update.h"
 #include <errno.h>
 #include <net/if.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@
  * nothing else it does is due more often than every 100 ms. */
 #define NAP_BUSY_NS  (2 * MS)        /* for a second after a control packet: OPEN, PROBE and CLOSE come in a row */
 #define NAP_NS       (10 * MS)
+#define NAP_UPDATE_NS (MS / 10)      /* no music plays then */
 #define DAC_RELEASE_NS (5000 * MS)   /* longer than the gap between tracks, short enough to switch players */
 enum st { UNPAIRED = ETA_ST_UNPAIRED, IDLE = ETA_ST_IDLE, STREAMING = ETA_ST_STREAMING, NO_DAC = ETA_ST_NO_DAC };
 static const char *const stname[] = { "UNPAIRED", "IDLE", "STREAMING", "NO_DAC" };
@@ -257,6 +259,7 @@ static void send_caps(const rx_addr *dst)
     ADD(ETA_TAG_STATE, &st, 1);
     if (rx.dac_name[0]) ADD(ETA_TAG_DAC_NAME, rx.dac_name, (uint8_t)strlen(rx.dac_name));
     ADD(ETA_TAG_DEVICE_ID, h.devid, ETA_DEVID_LEN);   /* SPEC 11.1: in every CAPS */
+    if (*update_says()) ADD(ETA_TAG_SYSTEM, update_says(), (uint8_t)strlen(update_says()));   /* revision 1.17 */
     uint8_t bm[2], bu[8];
     uint32_t us = atomic_load(&rx.buffer_us);
     eta_put16(bm, (uint16_t)(us < 10000 ? 10 : us / 1000));   /* an older sender holds 10 ms, the least it knows */
@@ -699,7 +702,19 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
             send_to(src);
         }
         break;
+    case ETA_T_UPDATE: {   /* revision 1.17, SPEC 7.5 */
+        uint8_t is[2], at[4];
+        uint32_t place = 0;
+        if (pi < 0 || !h.pt.p[pi].has_id || !update_message(h.pt.p[pi].id, h.st == STREAMING || h.hold_n || song_on(), b, len, rx_mono(), is, &place)) break;
+        eta_ctrl_begin(out, sizeof out, ETA_T_UPDATE_STATE, h.epoch);
+        ADD(ETA_TAG_UPDATE_RESULT, is, 2);
+        eta_put32(at, place);
+        if (is[0] == ETA_UPD_RECEIVING) ADD(ETA_TAG_UPDATE_PLACE, at, 4);
+        send_to(src);
+        break;
+    }
     case ETA_T_OPEN:
+        if (update_busy(rx_mono())) { send_error(src, ETA_ERR_BUSY, "the receiver is being updated"); break; }
         if ((h.st == STREAMING || h.hold_n) && !active) {   /* one stream at a time; the held OPEN is the active sender's next one */
             if (!t.v[ETA_TAG_TAKEOVER] || pi < 0) {   /* the first sender to play keeps the DAC */
                 send_error(src, ETA_ERR_BUSY, "playing from another sender");
@@ -1393,7 +1408,8 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
         dnssd_poll();
         if (h.verify_done_at && now >= h.verify_done_at) break;
         if (seconds > 0 && now - h.start_ns >= (uint64_t)(seconds * 1e9)) break;
-        struct timespec ts = { 0, (long)(now - heard < 1000 * MS ? NAP_BUSY_NS : NAP_NS) };
+        bool update = update_busy(now);   /* one piece at a time, each after the last one's answer */
+        struct timespec ts = { 0, (long)(now - heard >= 1000 * MS ? NAP_NS : update ? NAP_UPDATE_NS : NAP_BUSY_NS) };
         nanosleep(&ts, NULL);
     }
     dnssd_stop();
