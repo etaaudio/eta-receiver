@@ -27,8 +27,9 @@ static rx_snap snap(void) { pthread_mutex_lock(&rx.snap_mu); rx_snap s = rx.snap
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { rx_addr a; size_t len; uint8_t b[256]; } in[16];
 static unsigned in_h, in_t;
-static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos; } plays;   /* who = 0: nobody */
-static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender. A CAPS' code is how many formats it lists, a STATUS' the state */
+static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos, since; } plays;   /* who = 0: nobody. since: it sends 1 ms every ms from then on, as a real one does; 0: as fast as it can */
+enum { ELSEWHERE = 100 };          /* who + ELSEWHERE: the same sender at its other address (Wi-Fi beside the cable) */
+static struct { bool any; uint16_t code; } said[ELSEWHERE + 4][256];   /* the last of each type to each sender. A CAPS' code is how many formats it lists, a STATUS' the state */
 static _Atomic bool stuck;       /* the polling thread stops where it has handed on an OPEN */
 static _Atomic bool early;       /* an OPEN_OK came before the polling thread takes that sender's sound */
 
@@ -46,9 +47,10 @@ int net_next(net_t *n, net_pkt *k)
     if (in_t != in_h) {
         *k = (net_pkt){ .data = in[in_t % 16].b, .len = (uint32_t)in[in_t % 16].len, .src = in[in_t % 16].a, .ts_ns = rx_mono() };
         in_t++;
-    } else if (plays.who && plays.pos < rx.snap.committed + plays.lead) {   /* the polling thread's own: no lock */
+    } else if (plays.who && plays.pos < (plays.since ? (rx_mono() - plays.since) / MS * 48 : rx.snap.committed + plays.lead)) {   /* the polling thread's own: no lock */
         eta_audio_hdr h = { .generation = plays.gen, .pos = plays.pos, .seq = plays.seq++, .flags = ETA_F_CYCLE_START };
         h.frames = (uint16_t)((sizeof b - ETA_AUDIO_HDR) / plays.bpf);
+        if (plays.since) h.frames = 48;
         eta_audio_hdr_write(b, &h);
         memset(b + ETA_AUDIO_HDR, plays.tone, sizeof b - ETA_AUDIO_HDR);
         if (!plays.pos) b[ETA_AUDIO_HDR] = FIRST;
@@ -94,12 +96,12 @@ static _Atomic unsigned port = 5;     /* the network port's number */
 unsigned if_nametoindex(const char *n) { (void)n; return port; }
 int status_open(const char *p) { (void)p; return 0; }
 static const char *_Atomic command;   /* for the status socket */
+static char said_back[16384];         /* the answer to it */
 static _Atomic bool agreed;           /* the answer to it: ok */
 static _Atomic unsigned turns;        /* of the helper's loop */
 void status_serve(int (*handle)(const char *, char *, size_t))
 {
-    static char o[1024];
-    if (command) { handle(command, o, sizeof o); agreed = !strncmp(o, "{\"ok\":true", 10); command = NULL; }
+    if (command) { handle(command, said_back, sizeof said_back); agreed = !strncmp(said_back, "{\"ok\":true", 10); command = NULL; }
     turns++;
 }
 static bool tell(const char *c) { command = c; UNTIL(!command); return agreed; }
@@ -119,7 +121,7 @@ static void say(int who)
 }
 static void hello(int who)
 {
-    uint8_t v = ETA_VERSION, id[ETA_DEVID_LEN] = { (uint8_t)who };
+    uint8_t v = ETA_VERSION, id[ETA_DEVID_LEN] = { (uint8_t)(who % ELSEWHERE) };
     eta_ctrl_begin(m, sizeof m, ETA_T_HELLO, (uint16_t)who);
     PUT(ETA_TAG_VERSIONS, &v, 1); PUT(ETA_TAG_DEVICE_ID, id, sizeof id);
     say(who);
@@ -136,10 +138,10 @@ static void ask(int who, uint16_t gen, eta_format f, uint32_t rate, int how)
     if (how & SONG) PUT(ETA_TAG_AHEAD_FRAMES, af, 4);
     say(who);
 }
-static void follow(int who, uint16_t gen)   /* SYNC: another receiver leads */
+static void follow(int who, uint16_t gen, uint32_t ms)   /* SYNC: another receiver leads */
 {
     uint8_t g[2], lag[4];
-    eta_put16(g, gen); eta_put32(lag, 60 * MS);
+    eta_put16(g, gen); eta_put32(lag, (uint32_t)(ms * MS));
     eta_ctrl_begin(m, sizeof m, ETA_T_SYNC, (uint16_t)who);
     PUT(ETA_TAG_GENERATION, g, 2); PUT(ETA_TAG_TARGET_LAG, lag, 4);
     say(who);
@@ -150,6 +152,15 @@ static void bye(int who, uint16_t gen)
     eta_put16(g, gen);
     eta_ctrl_begin(m, sizeof m, ETA_T_CLOSE, (uint16_t)who);
     PUT(ETA_TAG_GENERATION, g, 2);
+    say(who);
+}
+static bool plays_for(int who) { rx_cfg c = cfg(); rx_addr a = addr(who); return rx_addr_same(&c.peer, &a); }   /* the active sender, at that address */
+static void probe(int who)
+{
+    uint8_t n[2];
+    eta_put16(n, 1500);
+    eta_ctrl_begin(m, sizeof m, ETA_T_PROBE, (uint16_t)who);
+    PUT(ETA_TAG_PROBE_SIZE, n, 2);
     say(who);
 }
 static bool hear(uint8_t tone) { for (int d = 0; d < rx.ndev; d++) if (heard[d] != tone) return false; return true; }
@@ -187,11 +198,16 @@ static void a_second(void)   /* goes by while the sound plays on: each sender ma
     UNTIL(snap().last_audio_ns >= t);
 }
 
-static void silence(void)   /* its sound just stops: the stream ends after T_IDLE */
+static void quiet(void)   /* nobody's sound comes any more */
 {
     pthread_mutex_lock(&mu);
     plays.who = 0;
     pthread_mutex_unlock(&mu);
+}
+
+static void silence(void)   /* its sound just stops: the stream ends after T_IDLE */
+{
+    quiet();
     later += 2001 * MS;
     UNTIL(!cfg().open && snap().cfg_seq == cfg().seq);
 }
@@ -227,6 +243,7 @@ int main(void)
     strcpy(rx.dev[0], "hw:0");
     strcpy(rx.dev[1], "hw:1");
     rx.pair_all = true;
+    rx.ifname = "test";
     rx.sink = &alsa_sink;
     atomic_store(&rx.buffer_us, 50000);
     assert(mkdtemp(dir));
@@ -237,6 +254,7 @@ int main(void)
         snprintf(f, sizeof f, "%s/peer", dir); unlink(f);
         snprintf(f, sizeof f, "%s/device_id", dir); unlink(f);
         snprintf(f, sizeof f, "%s/buffer_ms", dir); unlink(f);
+        snprintf(f, sizeof f, "%s/latency", dir); unlink(f);
         snprintf(f, sizeof f, "%s/peer.tmp", dir); rmdir(f);
         return rmdir(dir) || how;
     }
@@ -269,7 +287,7 @@ int main(void)
 
     /* The same while this receiver follows another one: only for that stream (SPEC 10.3). */
     play(1, gen, S16, 48000, 0);
-    follow(1, gen++);
+    follow(1, gen++, 60);
     UNTIL(cfg().has_target);
     play(1, gen++, S16, 48000, 0);
     assert(!cfg().has_target);
@@ -338,6 +356,61 @@ int main(void)
     play(1, 600, S16, 48000, 0);
     play(2, 600, S16, 48000, TAKEOVER);
     puts("ok: the same number from another sender");
+
+    /* A sender on a cable and Wi-Fi says HELLO on both while it plays (SPEC 11.8): it is answered there, and the music goes on. */
+    enum { WIFI = 1 + ELSEWHERE };
+    play(1, gen, S16, 48000, TAKEOVER);
+    for (int i = 0; i < 3; i++) {
+        forget();
+        hello(WIFI);
+        UNTIL(told(WIFI, ETA_T_CAPS, 4));
+        hello(1);
+        UNTIL(told(1, ETA_T_CAPS, 4));
+        a_second();
+        t = turns;
+        UNTIL(turns - t >= 3);
+        assert(cfg().accepting && cfg().gen == gen && plays_for(1));
+        assert(!told(WIFI, ETA_T_STATUS, ETA_ST_STREAMING));
+    }
+    puts("ok: a HELLO from the playing sender's other address moves nothing");
+
+    /* The cable is pulled: the sender goes on over Wi-Fi at once. It asks there before the cable has been quiet for 0.5 s: never told
+     * that it isn't paired, or it would give up (SPEC 9.1). */
+    forget();
+    quiet();
+    uint64_t pulled = rx_mono();
+    hello(WIFI);
+    probe(WIFI);
+    ask(WIFI, ++gen, S16, 48000, 0);
+    UNTIL(told(WIFI, ETA_T_PROBE_OK, 0));
+    sound(WIFI, gen++, S16, 48000, 0);
+    assert(rx_mono() - pulled >= 500 * MS && !said[WIFI][ETA_T_ERROR].any);
+    printf("ok: a move from the cable to Wi-Fi, after %d ms\n", (int)((rx_mono() - pulled) / MS));
+
+    /* Back, and it only says HELLO: the stream on the old path ends once that is quiet, not after T_IDLE. */
+    quiet();
+    pulled = rx_mono();
+    hello(1);
+    UNTIL(!cfg().accepting);
+    assert(rx_mono() - pulled >= 450 * MS && rx_mono() - pulled < 1500 * MS && plays_for(1));
+
+    /* It stops on the one path as it should and starts on the other: nothing to wait for. */
+    play(1, gen, S16, 48000, 0);
+    forget();
+    hello(WIFI);
+    UNTIL(told(WIFI, ETA_T_CAPS, 4));
+    bye(1, gen++);
+    UNTIL(!cfg().accepting);
+    play(WIFI, gen++, S16, 48000, 0);
+    assert(!said[WIFI][ETA_T_ERROR].any);
+    puts("ok: a move back, and one after a CLOSE");
+    hello(1);
+    a_second();
+    quiet();
+    bye(WIFI, (uint16_t)(gen - 1));
+    UNTIL(!cfg().accepting);
+    hello(1);
+    UNTIL(plays_for(1));
 
     /* A DAC that takes long to open: its sender has given up when the OPEN_OK comes, and asks again under another number. The DACs stay
      * open for that, or it would never play (SPEC 12.2: reopen if the format changed). Nothing of the stream before is heard. */
@@ -418,6 +491,37 @@ int main(void)
     assert(told(2, ETA_T_ERROR, ETA_ERR_TAKEN_OVER));
     end();
     puts("ok: nobody else's turn between two songs");
+
+    /* A group follower whose DAC adds more latency than its buffer has room for (SPEC 10.3). With 20 ms and 13 of them in the DAC the start
+     * still fits with less queued; with 50 and 40, on a DAC that takes 5 ms at a time, it doesn't: the music goes on beside the leader's.
+     * Never one start after the other. */
+    begin(1);
+    static const struct { const char *buffer, *latency; uint32_t lag; bool fits; } late[] = {
+        { "buffer 20", "latency hw:0 13000", 20, true }, { "buffer 50", "latency hw:0 40000", 50, false }, { "buffer 50", "latency hw:0 60000", 50, false } };
+    for (int i = 0; i < 3; i++) {
+        silence();
+        assert(tell(late[i].buffer) && tell(late[i].latency));
+        forget();
+        ask(1, gen, S16, 48000, 0);
+        UNTIL(told(1, ETA_T_OPEN_OK, gen));
+        pthread_mutex_lock(&mu);
+        plays = (__typeof__(plays)){ .who = 1, .gen = gen, .bpf = 4, .tone = 1, .since = rx_mono() };
+        pthread_mutex_unlock(&mu);
+        UNTIL(snap().running);
+        n = started;
+        for (int k = 0; k < 25; k++) { follow(1, gen, late[i].lag); usleep(100000); }   /* 2.5 s: SYNC every 100 ms */
+        rx_snap s = snap();
+        int again = started - n - (int)s.counters[C_UNDERRUN];   /* a busy machine runs so little dry */
+        fprintf(stderr, "   %s, %s: started again %d times, %.1f ms behind\n", late[i].buffer, late[i].latency, again, s.lag_ns / 1e6);
+        assert(again <= 1 && s.running && cfg().accepting && cfg().has_target);
+        bool fits = late[i].fits && !s.counters[C_UNDERRUN];
+        if (fits) UNTIL((s = snap()).have_lag && abs(s.lag_ns - (int)(late[i].lag * MS)) < 2000000);
+        assert(tell("status") && !strstr(said_back, "\"can_follow\":false") == fits);
+        gen++;
+    }
+    assert(tell("latency hw:0 0") && tell("buffer 50"));
+    puts("ok: a follower with a slow DAC doesn't start over and over");
+    end();
 
     /* The DAC is unplugged while nothing plays: the senders hear it, and when it is back (SPEC 12.2). Held by the receiver or not. */
     begin(1);

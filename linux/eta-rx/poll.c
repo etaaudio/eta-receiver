@@ -13,6 +13,8 @@ static struct {
     bool running;          /* output started */
     bool ran_dry;   /* stopped by an underrun, not started again yet */
     uint64_t trim_until;   /* a small buffer just restarted: drop its backlog */
+    bool cant_follow;      /* rx_snap's */
+    bool tight_dry;        /* a follower's smaller fill ran dry in this stream: not again */
     uint32_t fill;         /* frames to keep queued to the DAC driver: eta_alsa_fill_ms(buffer level) */
     uint32_t counters[6], missing_cycles;
     uint32_t drop_stranger, drop_closed, drop_header, drop_short;
@@ -58,7 +60,7 @@ static void apply_cfg(void)
     if (new_stream) {   /* SPEC 12.2: drop buffered audio, start clean */
         ring_reset(&rx.ring, c.fmt, c.rate);
         for (int d = 0; d < rx.ndev; d++) rx.sink->reset(d);
-        p.running = p.ran_dry = false;
+        p.running = p.ran_dry = p.cant_follow = p.tight_dry = false;
         p.trim_until = 0;
         for (int d = 1; d < RX_MAX_DACS; d++) {
             p.f[d].running = false;
@@ -241,6 +243,17 @@ static uint32_t fill_frames(uint32_t level)
     return rx.sink->fill_ms ? US_FRAMES(rx.sink->fill_ms(level / 1000) * 1000) : US_FRAMES(eta_alsa_fill_us(level));
 }
 
+/* What a follower keeps queued to the DAC to play `need` frames after they arrive: the usual fill, when at least one send fits beside it.
+ * Else, for small buffers (1 ms periods), half of need but at least 3 ms, as eta_alsa_fill_ms has it. 0: neither fits, it can't follow. */
+static uint32_t follow_fill(int64_t need)
+{
+    uint32_t level = level_us(), fill = fill_frames(level), send = US_FRAMES(atomic_load_explicit(&rx.cycle_us, memory_order_relaxed));
+    if (need >= (int64_t)fill + send) return fill;
+    if (p.tight_dry || level >= ETA_LOW_LATENCY_MS * 1000 || need < (int64_t)US_FRAMES(6000)) return 0;
+    fill = fill_frames((uint32_t)(need * 1000000 / p.cfg.rate));
+    return need >= (int64_t)fill + send ? fill : 0;
+}
+
 /* A song sent ahead (SPEC 10.4). Once started the DAC never stops until the end: it gets silence while there is nothing to play. */
 static int64_t song_cycle(uint64_t now)
 {
@@ -270,12 +283,15 @@ static int64_t output_cycle(uint64_t now)
     if (!p.cfg.open) return 0;
     if (rx.ring.song) return song_cycle(now);
     bool follow = p.cfg.has_target && p.cfg.accepting;
+    int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : 0;
+    uint32_t fits = follow ? follow_fill(need) : 0;
+    p.cant_follow = follow && !fits;
+    follow = fits;   /* else it would start later than the target every time, and so start over and over */
     if (!p.running) {
         uint32_t level = level_us();
-        uint32_t fill = fill_frames(level);
-        int64_t need = follow ? eta_sync_start_frames(p.cfg.rate, p.cfg.target_ns, rx.lat_ns[0]) : US_FRAMES(level);
+        uint32_t fill = follow ? fits : fill_frames(level);
+        if (!follow) need = US_FRAMES(level);
         int64_t have = ring_ahead(&rx.ring);   /* a follower's lag from here: the fill below is taken from it, not added */
-        if (follow && need < fill) need = fill;
         if (p.cfg.accepting && have >= need) {
             if (follow && have > need) ring_take(&rx.ring, NULL, (uint32_t)(have - need));   /* start on the leader's lag */
             /* Revision 1.12: what came in during the stall that ran a small buffer dry would stay as latency for
@@ -305,6 +321,7 @@ static int64_t output_cycle(uint64_t now)
     if (d < 0) {                         /* underrun: refill by the start rule; the follower DACs start again with it */
         p.counters[C_UNDERRUN]++;
         p.ran_dry = true;
+        p.tight_dry |= follow && p.fill < fill_frames(level_us());
         rx.sink->stop(0);
         p.running = false;
         for (int k = 1; k < RX_MAX_DACS; k++) stop_follower(k);
@@ -359,12 +376,13 @@ static void publish(int64_t delay)
     s->drop_short = p.drop_short;
     s->packets = p.packets;
     s->bytes = p.bytes;
-    s->last_audio_ns = p.last_audio_ns;
+    s->last_audio_ns = s->arrived_ns = p.last_audio_ns;
     s->ended = !p.cfg.accepting && !p.running;
     if (rx.ring.song) ahead_snap(s, delay);
     s->have_lag = p.running && p.sync.have;
     s->lag_ns = p.sync.have ? eta_sync_lag_ns(&p.sync, rx.lat_ns[0]) : 0;
     s->slips = p.sync.slips;
+    s->cant_follow = p.cant_follow;
     s->dac[0].running = p.running;
     for (int d = 1; d < RX_MAX_DACS; d++) {
         __typeof__(p.f[0]) *x = &p.f[d];
