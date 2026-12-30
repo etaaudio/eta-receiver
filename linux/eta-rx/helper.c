@@ -55,6 +55,7 @@ static struct {
     struct { rx_addr who; eta_format fmt; uint32_t rate, buffer_us; } open_for;   /* what the DACs were opened for, until a CLOSE or a timeout; rate = 0: nothing */
     uint64_t idle_at;               /* when the last stream ended */
     uint64_t target_at;             /* last SYNC (revision 1.9); a follower without one for 2 s stops slipping */
+    bool said_cant;                 /* the log has it for this stream: rx_snap.cant_follow */
     uint64_t outputs_hash;   /* the devices CAPS OUTPUTS listed last: a DAC plugged in or out changes it */
     uint64_t rate_packets, rate_bytes;
     uint16_t song_epoch;   /* revision 1.19, a song sent ahead: its sender's */
@@ -621,6 +622,7 @@ static bool on_open(const eta_tlv_index *t, const rx_addr *src, uint16_t epoch) 
     }
     h.open_for = (__typeof__(h.open_for)){ *src, f, rate, atomic_load(&rx.buffer_us) };
     h.song_epoch = epoch;
+    h.said_cant = false;
     pthread_mutex_lock(&rx.cfg_mu);
     rx.cfg.ahead = (uint32_t)ahead;
     rx.cfg.dacs = dacs;
@@ -962,7 +964,7 @@ static int build_status(char *o, size_t cap)
     P(",\"sync\":");   /* revision 1.9 (SPEC 10.3) */
     if (h.st == STREAMING && s.have_lag) {
         P("{\"role\":\"%s\",\"lag_ns\":%d,\"slips\":%u,\"target_ns\":", c.has_target ? "follower" : "leader", (int)s.lag_ns, s.slips);
-        if (c.has_target) P("%d,\"error_ns\":%d}", (int)c.target_ns, (int)(s.lag_ns - c.target_ns)); else P("null,\"error_ns\":null}");
+        if (c.has_target) P("%d,\"error_ns\":%d,\"can_follow\":%s}", (int)c.target_ns, (int)(s.lag_ns - c.target_ns), s.cant_follow ? "false" : "true"); else P("null,\"error_ns\":null}");
     } else P("null");
     if (rx.sink == &sim_sink && s.sim_raw_ns) {   /* the CI sync check: which test-signal frame plays at a CLOCK_MONOTONIC_RAW time */
         P(",\"sim_play\":{\"raw_ns\":%llu,\"pos\":%.3f,\"signal\":", (unsigned long long)s.sim_raw_ns, s.sim_pos);
@@ -1371,6 +1373,11 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
         if (c.has_target && (int64_t)(now - h.target_at) > (int64_t)(2000 * MS)) {   /* the sender stopped sending SYNC: we lead, or play alone */
             fprintf(stderr, "eta-rx: no SYNC for 2 s; no longer following a group leader\n");
             set_target(false, 0);
+        }
+        if (s.cant_follow && fresh && c.has_target && h.st == STREAMING && !h.said_cant) {
+            h.said_cant = true;
+            fprintf(stderr, "eta-rx: can't follow: this DAC's latency of %.3f ms leaves too little of the leader's %.3f ms; it plays on at its own lag\n",
+                    atomic_load(&rx.lat_ns[0]) * 1e-6, c.target_ns * 1e-6);
         }
         if (h.hold_n && settled()) {   /* the stream before has ended: now the next */
             uint8_t b[sizeof h.hold];

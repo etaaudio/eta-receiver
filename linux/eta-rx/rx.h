@@ -215,6 +215,7 @@ typedef struct {
     bool have_lag;         /* revision 1.9: the lag estimate (SPEC 10.3), DAC latency included */
     int32_t lag_ns;
     uint32_t slips;
+    bool cant_follow;      /* the leader's lag has no room for this DAC's latency: it plays on at its own */
     uint64_t sim_raw_ns;   /* --no-alsa: the wire position (fractional) playing at this CLOCK_MONOTONIC_RAW time */
     double sim_pos;
     struct {               /* revision 1.10: each DAC; [0] is the leader (its lag is above) */

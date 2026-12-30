@@ -7,7 +7,7 @@
 #include "../linux/eta-rx/alsa_out.c"
 
 static _Atomic int card = 1, card2 = 1;   /* 0: unplugged; another number: plugged in again. card2: the second DAC's, in test_open.c */
-static _Atomic int opened, closed;
+static _Atomic int opened, closed, started;   /* started: the leader DAC */
 struct _snd_pcm { int card, dev; bool running; uint64_t t0, looked; snd_pcm_uframes_t written, last, frames; uint32_t rate, width; uint8_t *mem; snd_pcm_channel_area_t ar[2]; };
 struct _snd_pcm_hw_params { unsigned rate; };
 struct _snd_pcm_sw_params { int x; };
@@ -57,7 +57,7 @@ int snd_pcm_open(snd_pcm_t **h, const char *n, snd_pcm_stream_t s, int m)
     return 0;
 }
 int snd_pcm_close(snd_pcm_t *h) { plays_on[h->dev] = false; free(h->mem); free(h); closed++; return 0; }
-int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = true; h->t0 = h->looked = rx_mono(); return 0; }
+int snd_pcm_start(snd_pcm_t *h) { if (!there(h)) return -ENODEV; if (!h->dev) started++; h->running = plays_on[h->dev] = true; h->t0 = h->looked = rx_mono(); return 0; }
 int snd_pcm_drop(snd_pcm_t *h) { if (!there(h)) return -ENODEV; h->running = plays_on[h->dev] = false; h->written = 0; return 0; }
 int snd_pcm_prepare(snd_pcm_t *h) { return there(h) ? 0 : -ENODEV; }
 int snd_pcm_mmap_begin(snd_pcm_t *h, const snd_pcm_channel_area_t **ar, snd_pcm_uframes_t *off, snd_pcm_uframes_t *n)
