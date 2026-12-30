@@ -28,7 +28,7 @@ env:
 
 jobs:
   tla-invariants:
-    name: TLA+ invariants (must pass)
+    name: TLA+ invariants
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -41,43 +41,4 @@ jobs:
         run: |
           [ -f "$TLA2TOOLS" ] || curl -fsSL --create-dirs -o "$TLA2TOOLS" "$TLA2TOOLS_URL"
           echo "$TLA2TOOLS_SHA256  $TLA2TOOLS" | sha256sum -c -
-      - run: spec/check.sh spec/ReceiverLifecycle.passing.cfg
-
-  tla-known-failure-held-open:
-    name: TLA+ HeldOpenBelongsToPaired (known failure)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # Known bug: unpair in linux/eta-rx/helper.c (~1164-1206) does not clear a held OPEN (h.hold_n).
-    # Keep HeldOpenBelongsToPaired running visibly on every PR; fold into tla-invariants once fixed.
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: "17" }
-      - uses: actions/cache@v4
-        with: { path: .tla2tools, key: tla2tools-1.7.4-936a2620 }
-      - name: tla2tools.jar v1.7.4
-        run: |
-          [ -f "$TLA2TOOLS" ] || curl -fsSL --create-dirs -o "$TLA2TOOLS" "$TLA2TOOLS_URL"
-          echo "$TLA2TOOLS_SHA256  $TLA2TOOLS" | sha256sum -c -
-      - name: Run full ReceiverLifecycle.cfg (includes HeldOpenBelongsToPaired)
-        id: tlc_full
-        continue-on-error: true
-        run: |
-          set +e
-          spec/check.sh spec/ReceiverLifecycle.cfg > /tmp/tlc-full.log 2>&1
-          rc=$?
-          cat /tmp/tlc-full.log
-          if [ "$rc" -eq 0 ]; then
-            echo "::notice::HeldOpenBelongsToPaired now PASSES! Promote it into spec/ReceiverLifecycle.passing.cfg."
-            exit 0
-          fi
-          if grep -q "Invariant HeldOpenBelongsToPaired is violated" /tmp/tlc-full.log; then
-            echo "::warning::Known tracked TLA+ failure: HeldOpenBelongsToPaired violated (linux/eta-rx/helper.c unpair ~1164-1206 does not clear held OPEN)."
-            exit 1
-          fi
-          echo "::error::Unexpected TLC failure (not HeldOpenBelongsToPaired); see log above."
-          echo "unexpected=1" >> "$GITHUB_OUTPUT"
-          exit "$rc"
-      - name: Fail on unexpected TLC error
-        if: steps.tlc_full.outputs.unexpected == '1'
-        run: exit 1
+      - run: spec/check.sh

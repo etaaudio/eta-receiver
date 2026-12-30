@@ -419,6 +419,25 @@ int main(void)
     end();
     puts("ok: nobody else's turn between two songs");
 
+    /* A sender is unpaired while its next song waits: that OPEN goes with it, and isn't answered later. */
+    #define ONE "01000000000000000000000000000000"
+    begin(1);
+    play(1, 810, S16, 48000, SONG);
+    a_second();
+    forget();
+    stuck = true;
+    ask(1, 811, S16, 48000, SONG);
+    UNTIL(!cfg().accepting);
+    assert(tell("unpair " ONE));
+    stuck = false;
+    UNTIL(snap().cfg_seq == cfg().seq && snap().ended);
+    t = turns;
+    UNTIL(turns - t >= 20);
+    assert(!told(1, ETA_T_ERROR, ETA_ERR_NOT_PAIRED) && !told(1, ETA_T_OPEN_OK, 811));
+    assert(tell("pair " ONE));
+    end();
+    puts("ok: a sender unpaired while its next song waits");
+
     /* The DAC is unplugged while nothing plays: the senders hear it, and when it is back (SPEC 12.2). Held by the receiver or not. */
     begin(1);
     for (int held = 0; held < 2; held++) {
@@ -457,7 +476,6 @@ int main(void)
     end();
 
     /* One sender unpaired. If that can't be saved nothing changes, or it would be back after a restart: here a folder is in the way. */
-    #define ONE "01000000000000000000000000000000"
     card = 1;
     begin(1);
     char tmp[64];
