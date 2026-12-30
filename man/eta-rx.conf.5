@@ -69,6 +69,7 @@ the Ed25519 public key as 64 hex digits; where the file is stored, which user et
 The command must check the file itself. It exits with 0 once the new version is written and the system is about to restart, otherwise with the reason
 .RB ( ETA_UPD_E... ,
 2 to 12).
+After 15 minutes its process group gets SIGTERM, 10 seconds later SIGKILL, and the update has failed.
 While
 .IR update_file .trial
 exists, the running version is on trial: no updates, and senders hear that it isn't kept yet.

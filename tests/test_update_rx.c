@@ -6,14 +6,18 @@
 #include "monocypher-ed25519.h"
 #include "sha-256.h"
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define S 1000000000ull
 static uint64_t now = 100 * S, memory = 1ull << 30;
 uint64_t ahead_free(void) { return memory; }
+static bool deaf;   /* a command stuck in a card that doesn't answer: SIGKILL does nothing yet */
+int kill(pid_t p, int sig) { return deaf && sig ? 0 : (int)syscall(SYS_kill, p, sig); }
 
 static uint8_t secret[64], public[32], sys[3000], is[2];
 static const uint8_t me[16] = { 1 }, other[16] = { 2 };
@@ -71,6 +75,7 @@ static int end(const uint8_t *h)   /* as the sender: asks until it is written or
 int main(void)
 {
     char dir[] = "/tmp/update-rx-XXXXXX", path[64], trial[80], cmd[256], hex[65];
+    alarm(60);   /* a command that is never given up would keep this waiting for ever */
     assert(mkdtemp(dir));
     snprintf(path, sizeof path, "%s/new", dir);
     snprintf(trial, sizeof trial, "%s.trial", path);
@@ -126,6 +131,53 @@ int main(void)
     assert(in && fread(got, 1, sizeof got, in) == ETA_UPD_HDR + sizeof sys && !memcmp(got, h, ETA_UPD_HDR) && !memcmp(got + ETA_UPD_HDR, sys, sizeof sys));
     fclose(in);
     now += 121 * S; assert(!update_busy(now));   /* it never restarted */
+
+    /* The command hangs, and what it started with it: after 15 minutes all of it is ended, and the next update can come. */
+    char hangs[400];
+    snprintf(f, sizeof f, "%s/child", dir);
+    for (int how = 0; how < 4; how++) {   /* SIGTERM ends it; only its start, not what it started; nothing of it; not even SIGKILL, yet */
+        static const char *const first[] = { "sleep 600", "(trap '' TERM; exec sleep 600)", "trap '' TERM; sleep 600", "trap '' TERM; sleep 600" };
+        snprintf(hangs, sizeof hangs, "%s & echo $! >%s.new; mv %s.new %s; wait", first[how], f, f, f);
+        assert(update_init("ode-os rpi4 2.4.0", hex, path, hangs));
+        all(h);
+        assert(ask(me, false, ETA_UPD_END, h, 0, 0) == 100 + ETA_UPD_WRITING);
+        while (access(f, F_OK)) usleep(1000);
+        int child = 0;
+        in = fopen(f, "r");
+        assert(in && fscanf(in, "%d", &child) == 1);
+        fclose(in);
+        unlink(f);
+        now += 899 * S;
+        assert(update_busy(now) && !kill(child, 0));
+        now += 2 * S;
+        deaf = how == 3;
+        if (how < 2) assert(end(h) == ETA_UPD_EWRITE);
+        else {
+            assert(update_busy(now));
+            usleep(50000);
+            now += 11 * S;
+        }
+        assert(!update_busy(now) && ask(me, false, ETA_UPD_END, h, 0, 0) == ETA_UPD_EWRITE && access(path, F_OK));   /* music may play */
+        if (deaf) {
+            assert(begin(h) == ETA_UPD_EBUSY && !kill(child, 0));   /* but nothing else writes beside it */
+            deaf = false;
+            assert(!kill(-getpgid(child), SIGKILL));
+        }
+        for (int i = 0; begin(h) != 101; i++) { assert(i < 5000); usleep(1000); }
+        assert(kill(child, 0));
+        update_busy(now += 11 * S);
+    }
+
+    /* It ends at that very moment: what it says counts. */
+    snprintf(hangs, sizeof hangs, "touch %s", f);
+    assert(update_init("ode-os rpi4 2.4.0", hex, path, hangs));
+    all(h);
+    assert(ask(me, false, ETA_UPD_END, h, 0, 0) == 100 + ETA_UPD_WRITING);
+    while (access(f, F_OK)) usleep(1000);
+    usleep(100000);
+    now += 901 * S;
+    assert(end(h) == 100 + ETA_UPD_WRITTEN);
+    now += 121 * S; assert(!update_busy(now));
 
     assert(update_init("ode-os rpi4 2.5.0", hex, path, cmd));   /* the new version, tried once */
     fclose(fopen(trial, "w"));

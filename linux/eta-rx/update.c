@@ -5,6 +5,7 @@
 #include "eta_update.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,9 +25,10 @@ static struct {
     uint8_t bad[ETA_UPD_HDR], why;  /* refused for good: asked again, the same answer; why = 0: none */
     uint8_t failed;                 /* why this header's file wasn't installed */
     uint32_t length, got;
-    uint64_t began, last, looked;   /* the first begin; the newest piece; the last signature checked */
+    uint64_t began, last, looked;   /* the first begin; the newest piece, or the state's start; the last signature checked */
     int fd;
-    pid_t pid;
+    pid_t pid, group;               /* the command, until it is reaped; its process group, until all of it is gone */
+    bool ending;                    /* it took too long: told to end */
 } u = { .fd = -1 };
 
 static bool hex_key(const char *s)
@@ -73,6 +75,14 @@ static void drop(void)
     unlink(u.path);
 }
 
+/* Nothing of an earlier command is left that may still write. EPERM: something is, with other rights (sudo). */
+static bool gone(void)
+{
+    if (u.pid && waitpid(u.pid, NULL, WNOHANG) == u.pid) u.pid = 0;
+    if (!u.pid && u.group && kill(-u.group, 0) && errno == ESRCH) u.group = 0;
+    return !u.group;
+}
+
 /* Gives up what stopped coming, and sees whether the command is done. True: an update is under way, so no music. */
 bool update_busy(uint64_t now)
 {
@@ -93,6 +103,19 @@ bool update_busy(uint64_t now)
             u.state = ETA_UPD_WRITTEN;
             u.last = now;
         }
+        if (e && u.ending) kill(-u.group, SIGKILL);   /* what it started and left behind */
+        else u.group = 0;
+    } else if (u.state == ETA_UPD_WRITING && over(now, u.last, 900)) {
+        if (!u.ending) {   /* SIGTERM first: sudo passes that on, SIGKILL would end only sudo */
+            fprintf(stderr, "eta-rx: the update isn't installed after 15 minutes: ending it\n");
+            u.ending = true;
+            kill(-u.group, SIGTERM);
+        } else if (over(now, u.last, 910)) {
+            fprintf(stderr, "eta-rx: the update was not installed: given up\n");
+            kill(-u.group, SIGKILL);
+            drop();
+            u.failed = ETA_UPD_EWRITE;
+        }
     }
     if (u.state == ETA_UPD_WRITTEN && over(now, u.last, 120)) drop();   /* it didn't restart after all */
     return u.state != 0;
@@ -102,7 +125,7 @@ static uint8_t begin(const uint8_t *h, const uint8_t *who, bool playing, uint64_
 {
     eta_update w;
     if (trial()) return ETA_UPD_ETRIAL;
-    if (playing || u.state > ETA_UPD_RECEIVING || (u.state && memcmp(u.owner, who, sizeof u.owner))) return ETA_UPD_EBUSY;
+    if (playing || u.state > ETA_UPD_RECEIVING || (u.state && memcmp(u.owner, who, sizeof u.owner)) || !gone()) return ETA_UPD_EBUSY;
     if (u.state && !memcmp(u.header, h, ETA_UPD_HDR)) { u.last = now; return 0; }   /* goes on where it is */
     if (u.why && !memcmp(u.bad, h, ETA_UPD_HDR)) return u.why;
     if (eta_update_parse(h, ETA_UPD_HDR, &w)) return ETA_UPD_EHEADER;
@@ -136,12 +159,18 @@ static uint8_t begin(const uint8_t *h, const uint8_t *who, bool playing, uint64_
     return 0;
 }
 
-static void install(void)
+static void install(uint64_t now)
 {
     char *argv[] = { "sh", "-c", (char *)(uintptr_t)u.command, NULL };
     int e = close(u.fd) ? errno : 0;
     u.fd = -1;
-    if (!e) e = posix_spawn(&u.pid, "/bin/sh", NULL, NULL, argv, environ);
+    posix_spawnattr_t own;
+    if (!e) e = posix_spawnattr_init(&own);
+    if (!e) {
+        posix_spawnattr_setflags(&own, POSIX_SPAWN_SETPGROUP);   /* a process group of its own, to end all of it */
+        e = posix_spawn(&u.pid, "/bin/sh", NULL, &own, argv, environ);
+        posix_spawnattr_destroy(&own);
+    }
     if (e) {
         fprintf(stderr, "eta-rx: can't install the update: %s\n", strerror(e));
         u.pid = 0;
@@ -149,6 +178,9 @@ static void install(void)
         u.failed = ETA_UPD_EWRITE;
         return;
     }
+    u.group = u.pid;
+    u.ending = false;
+    u.last = now;
     u.state = ETA_UPD_WRITING;
 }
 
@@ -193,7 +225,7 @@ bool update_message(const uint8_t who[ETA_DEVID_LEN], bool playing, const uint8_
         if (!h) return false;
         if (same && !u.state && u.failed) why = u.failed;
         else if (!same || !mine) why = ETA_UPD_ENOTBEGUN;
-        else if (u.state == ETA_UPD_RECEIVING && u.got == u.length) { install(); why = u.failed; }
+        else if (u.state == ETA_UPD_RECEIVING && u.got == u.length) { install(now); why = u.failed; }
     } else return false;
     is[0] = why ? ETA_UPD_REFUSED : (uint8_t)u.state;
     is[1] = why;
