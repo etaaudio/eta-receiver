@@ -472,7 +472,7 @@ HelperApplyOutput ==
                       pOpen, pAccepting, pGen, pFmt, pPeer, pRunning,
                       snapEnded, dacPresent, badOpenOk>>
 
-\* unpair <id> (helper.c:1177-1206) -- faithful: does NOT clear hHold
+\* unpair <id>: handle_cmd in helper.c
 HelperUnpairOne ==
     /\ hPc = "LOOP"
     /\ \E s \in paired :
@@ -503,14 +503,20 @@ HelperUnpairOne ==
                      /\ snapFresh' = FALSE
                      /\ hSt' = "UNPAIRED"
            ELSE UNCHANGED <<hSt, hPeer, cfgOpen, cfgAccepting, cfgGen, cfgFmt, cfgPeer, cfgApplied, snapFresh>>
+        /\ IF wasActive   \* a held OPEN is the active sender's
+           THEN /\ hHold' = FALSE
+                /\ hHoldWho' = NONE
+                /\ hHoldFmt' = NONE
+                /\ hHoldGen' = 0
+                /\ hHoldAhead' = FALSE
+           ELSE UNCHANGED <<hHold, hHoldWho, hHoldFmt, hHoldGen, hHoldAhead>>
         /\ UNCHANGED <<hPc, hDacOpen, hOpenForWho, hOpenForFmt,
-                       hHold, hHoldWho, hHoldFmt, hHoldGen, hHoldAhead,
                        pendingWho, pendingFmt, pendingGen, pendingAhead,
                        cfgAhead,
                        pOpen, pAccepting, pGen, pFmt, pPeer, pRunning,
                        snapEnded, dacPresent, dacHwOpen, dacHwFmt, badOpenOk>>
 
-\* unpair (all) (helper.c:1164-1176) -- faithful: does NOT clear hHold
+\* unpair (all): handle_cmd in helper.c
 HelperUnpairAll ==
     /\ hPc = "LOOP"
     /\ paired /= {}
@@ -525,8 +531,12 @@ HelperUnpairAll ==
     /\ cfgApplied' = FALSE
     /\ snapFresh' = FALSE
     /\ hSt' = "UNPAIRED"
+    /\ hHold' = FALSE
+    /\ hHoldWho' = NONE
+    /\ hHoldFmt' = NONE
+    /\ hHoldGen' = 0
+    /\ hHoldAhead' = FALSE
     /\ UNCHANGED <<hPc, hDacOpen, hOpenForWho, hOpenForFmt,
-                   hHold, hHoldWho, hHoldFmt, hHoldGen, hHoldAhead,
                    pendingWho, pendingFmt, pendingGen, pendingAhead,
                    cfgAhead,
                    pOpen, pAccepting, pGen, pFmt, pPeer, pRunning,
