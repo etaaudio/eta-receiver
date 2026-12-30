@@ -1197,6 +1197,7 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
     if (!strcmp(cmd, "unpair")) {   /* every sender */
         if (unlink(h.peer_path) && errno != ENOENT) return ok_reply(o, cap, "could not remove the pairing file");
         stop_stream();
+        h.hold_n = 0;
         h.paired = false;
         h.pt.n = 0;
         memset(h.out, 0, sizeof h.out);
@@ -1224,6 +1225,7 @@ static int handle_cmd(const char *cmd, char *o, size_t cap)
         fprintf(stderr, "eta-rx: unpaired %s from the status socket (%d paired)\n", cmd + 7, h.pt.n);
         if (was_active) {
             stop_stream();
+            h.hold_n = 0;   /* a held OPEN is the active sender's */
             if (h.pt.n) {
                 set_active(0);
                 if (h.st == STREAMING) go(h.caps.n ? IDLE : NO_DAC);
