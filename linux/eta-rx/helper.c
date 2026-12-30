@@ -23,6 +23,7 @@
 #define NAP_BUSY_NS  (2 * MS)        /* for a second after a control packet: OPEN, PROBE and CLOSE come in a row */
 #define NAP_NS       (10 * MS)
 #define NAP_UPDATE_NS (MS / 10)      /* no music plays then */
+#define PATH_QUIET_NS (500 * MS)     /* no sound for so long: a sender heard at another address has moved */
 #define DAC_RELEASE_NS (5000 * MS)   /* longer than the gap between tracks, short enough to switch players */
 enum st { UNPAIRED = ETA_ST_UNPAIRED, IDLE = ETA_ST_IDLE, STREAMING = ETA_ST_STREAMING, NO_DAC = ETA_ST_NO_DAC };
 static const char *const stname[] = { "UNPAIRED", "IDLE", "STREAMING", "NO_DAC" };
@@ -62,6 +63,7 @@ static struct {
     uint8_t hold[256];     /* an OPEN that waits until the DAC has played that end */
     size_t hold_n;
     rx_addr hold_from;
+    struct { bool on; rx_addr from; uint8_t id[ETA_DEVID_LEN]; uint64_t at; } second;   /* the playing sender's other address, and when it last asked there */
     double pps, bps;
     struct { rx_addr a; bool has_id, has_host; uint8_t id[ETA_DEVID_LEN], host[ETA_DEVID_LEN]; char name[64]; uint64_t last; } seen[16];   /* senders heard (HELLO), newest first */
     int nseen;
@@ -487,6 +489,19 @@ static void heard_hello(int i, const rx_addr *src, const uint8_t *id, const uint
     }
 }
 
+/* The sound of paired sender i still comes from its saved address. */
+static bool plays_there(int i)
+{
+    return h.st == STREAMING && rx_addr_same(&h.pt.p[i].a, &h.peer) && (int64_t)(rx_mono() - get_snap().arrived_ns) < (int64_t)PATH_QUIET_NS;
+}
+
+/* It has moved to the other address after all. */
+static void second_takes_over(int i)
+{
+    h.second.on = false;
+    heard_hello(i, &h.second.from, h.second.id, NULL, "");
+}
+
 static void stop_stream(void)
 {
     rx_cfg c = get_cfg();
@@ -658,6 +673,17 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         h.pt.p[pi].a.in6.sin6_port = src->in6.sin6_port;
         if (rx_addr_same(src, &h.peer)) h.peer.in6.sin6_port = src->in6.sin6_port;
     }
+    /* A HELLO there was answered, so the sender goes on with PROBE and OPEN. NOT_PAIRED would make it give up (SPEC 9.1): while the
+     * sound still comes the old way its OPEN isn't answered, and it asks again. */
+    if (pi < 0 && h.second.on && rx_addr_same(src, &h.second.from) && (ch.type == ETA_T_PROBE || ch.type == ETA_T_OPEN) &&
+        (pi = rx_peers_match_hello(&h.pt, src, h.second.id)) >= 0) {
+        h.second.from = *src;
+        h.second.at = rx_mono();
+        if (ch.type == ETA_T_OPEN) {
+            if (plays_there(pi)) return;
+            second_takes_over(pi);
+        }
+    }
     bool asks = ch.type == ETA_T_HELLO || ch.type == ETA_T_PROBE || ch.type == ETA_T_OPEN;
     bool fresh = ch.type == ETA_T_HELLO && saw(src, &t);
     int same = h.paired && pi < 0 && id ? rx_peers_by_host(&h.pt, host) : -1;
@@ -689,7 +715,12 @@ static void on_ctrl(const uint8_t *b, size_t len, const rx_addr *src)
         if (!memchr(vers, ETA_VERSION, (size_t)nv)) { send_error(src, ETA_ERR_UNSUPPORTED_VERSION, "no common version"); return; }
         bool was_unpaired = !h.paired;
         if (was_unpaired) pair(src, id, host, nm);   /* unpaired: the first sender to say HELLO pairs */
-        else heard_hello(pi, src, id, host, nm);     /* paired: its address, binding and name; it may have moved */
+        else if (id && !rx_addr_same(src, &h.pt.p[pi].a) && plays_there(pi)) {   /* a cable and Wi-Fi at once (SPEC 11.8): the music goes on */
+            h.second.on = true;
+            h.second.from = *src;
+            memcpy(h.second.id, id, ETA_DEVID_LEN);
+            h.second.at = rx_mono();
+        } else heard_hello(pi, src, id, host, nm);   /* paired: its address, binding and name; it may have moved */
         if (rx_addr_same(src, &h.peer)) snprintf(h.peer_name, sizeof h.peer_name, "%s", nm);
         if (was_unpaired) go(h.caps.n ? IDLE : NO_DAC);
         send_caps(src);
@@ -1325,6 +1356,11 @@ int helper_run(const char *name, const char *state_dir, double seconds, const ch
             fprintf(stderr, "eta-rx: no audio for 2 s\n");
             end_stream_idle();
             h.open_for.rate = 0;
+        }
+        /* No sound since the sender asked at its other address: it has moved there. */
+        if (h.second.on && h.st == STREAMING && fresh && s.arrived_ns <= h.second.at && (int64_t)(now - s.arrived_ns) >= (int64_t)PATH_QUIET_NS) {
+            int i = rx_peers_match_hello(&h.pt, &h.second.from, h.second.id);
+            if (i >= 0 && rx_addr_same(&h.pt.p[i].a, &h.peer)) second_takes_over(i); else h.second.on = false;
         }
         /* Let other players on this machine use the DAC between streams. */
         if (!rx.hog && h.dac_open && h.st != STREAMING && (int64_t)(now - h.idle_at) > (int64_t)DAC_RELEASE_NS) {

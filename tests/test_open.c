@@ -28,7 +28,8 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { rx_addr a; size_t len; uint8_t b[256]; } in[16];
 static unsigned in_h, in_t;
 static struct { int who; uint16_t gen; uint32_t bpf, lead, seq; uint8_t tone; uint64_t pos; } plays;   /* who = 0: nobody */
-static struct { bool any; uint16_t code; } said[4][256];   /* the last of each type to each sender. A CAPS' code is how many formats it lists, a STATUS' the state */
+enum { ELSEWHERE = 100 };          /* who + ELSEWHERE: the same sender at its other address (Wi-Fi beside the cable) */
+static struct { bool any; uint16_t code; } said[ELSEWHERE + 4][256];   /* the last of each type to each sender. A CAPS' code is how many formats it lists, a STATUS' the state */
 static _Atomic bool stuck;       /* the polling thread stops where it has handed on an OPEN */
 static _Atomic bool early;       /* an OPEN_OK came before the polling thread takes that sender's sound */
 
@@ -119,7 +120,7 @@ static void say(int who)
 }
 static void hello(int who)
 {
-    uint8_t v = ETA_VERSION, id[ETA_DEVID_LEN] = { (uint8_t)who };
+    uint8_t v = ETA_VERSION, id[ETA_DEVID_LEN] = { (uint8_t)(who % ELSEWHERE) };
     eta_ctrl_begin(m, sizeof m, ETA_T_HELLO, (uint16_t)who);
     PUT(ETA_TAG_VERSIONS, &v, 1); PUT(ETA_TAG_DEVICE_ID, id, sizeof id);
     say(who);
@@ -150,6 +151,15 @@ static void bye(int who, uint16_t gen)
     eta_put16(g, gen);
     eta_ctrl_begin(m, sizeof m, ETA_T_CLOSE, (uint16_t)who);
     PUT(ETA_TAG_GENERATION, g, 2);
+    say(who);
+}
+static bool plays_for(int who) { rx_cfg c = cfg(); rx_addr a = addr(who); return rx_addr_same(&c.peer, &a); }   /* the active sender, at that address */
+static void probe(int who)
+{
+    uint8_t n[2];
+    eta_put16(n, 1500);
+    eta_ctrl_begin(m, sizeof m, ETA_T_PROBE, (uint16_t)who);
+    PUT(ETA_TAG_PROBE_SIZE, n, 2);
     say(who);
 }
 static bool hear(uint8_t tone) { for (int d = 0; d < rx.ndev; d++) if (heard[d] != tone) return false; return true; }
@@ -187,11 +197,16 @@ static void a_second(void)   /* goes by while the sound plays on: each sender ma
     UNTIL(snap().last_audio_ns >= t);
 }
 
-static void silence(void)   /* its sound just stops: the stream ends after T_IDLE */
+static void quiet(void)   /* nobody's sound comes any more */
 {
     pthread_mutex_lock(&mu);
     plays.who = 0;
     pthread_mutex_unlock(&mu);
+}
+
+static void silence(void)   /* its sound just stops: the stream ends after T_IDLE */
+{
+    quiet();
     later += 2001 * MS;
     UNTIL(!cfg().open && snap().cfg_seq == cfg().seq);
 }
@@ -338,6 +353,61 @@ int main(void)
     play(1, 600, S16, 48000, 0);
     play(2, 600, S16, 48000, TAKEOVER);
     puts("ok: the same number from another sender");
+
+    /* A sender on a cable and Wi-Fi says HELLO on both while it plays (SPEC 11.8): it is answered there, and the music goes on. */
+    enum { WIFI = 1 + ELSEWHERE };
+    play(1, gen, S16, 48000, TAKEOVER);
+    for (int i = 0; i < 3; i++) {
+        forget();
+        hello(WIFI);
+        UNTIL(told(WIFI, ETA_T_CAPS, 4));
+        hello(1);
+        UNTIL(told(1, ETA_T_CAPS, 4));
+        a_second();
+        t = turns;
+        UNTIL(turns - t >= 3);
+        assert(cfg().accepting && cfg().gen == gen && plays_for(1));
+        assert(!told(WIFI, ETA_T_STATUS, ETA_ST_STREAMING));
+    }
+    puts("ok: a HELLO from the playing sender's other address moves nothing");
+
+    /* The cable is pulled: the sender goes on over Wi-Fi at once. It asks there before the cable has been quiet for 0.5 s: never told
+     * that it isn't paired, or it would give up (SPEC 9.1). */
+    forget();
+    quiet();
+    uint64_t pulled = rx_mono();
+    hello(WIFI);
+    probe(WIFI);
+    ask(WIFI, ++gen, S16, 48000, 0);
+    UNTIL(told(WIFI, ETA_T_PROBE_OK, 0));
+    sound(WIFI, gen++, S16, 48000, 0);
+    assert(rx_mono() - pulled >= 500 * MS && !said[WIFI][ETA_T_ERROR].any);
+    printf("ok: a move from the cable to Wi-Fi, after %d ms\n", (int)((rx_mono() - pulled) / MS));
+
+    /* Back, and it only says HELLO: the stream on the old path ends once that is quiet, not after T_IDLE. */
+    quiet();
+    pulled = rx_mono();
+    hello(1);
+    UNTIL(!cfg().accepting);
+    assert(rx_mono() - pulled >= 450 * MS && rx_mono() - pulled < 1500 * MS && plays_for(1));
+
+    /* It stops on the one path as it should and starts on the other: nothing to wait for. */
+    play(1, gen, S16, 48000, 0);
+    forget();
+    hello(WIFI);
+    UNTIL(told(WIFI, ETA_T_CAPS, 4));
+    bye(1, gen++);
+    UNTIL(!cfg().accepting);
+    play(WIFI, gen++, S16, 48000, 0);
+    assert(!said[WIFI][ETA_T_ERROR].any);
+    puts("ok: a move back, and one after a CLOSE");
+    hello(1);
+    a_second();
+    quiet();
+    bye(WIFI, (uint16_t)(gen - 1));
+    UNTIL(!cfg().accepting);
+    hello(1);
+    UNTIL(plays_for(1));
 
     /* A DAC that takes long to open: its sender has given up when the OPEN_OK comes, and asks again under another number. The DACs stay
      * open for that, or it would never play (SPEC 12.2: reopen if the format changed). Nothing of the stream before is heard. */

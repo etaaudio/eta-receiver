@@ -211,6 +211,7 @@ typedef struct {
     uint32_t counters[6], missing_cycles;
     uint32_t drop_stranger, drop_closed, drop_header, drop_short;   /* audio dropped before the ring, by reason */
     uint64_t packets, bytes, last_audio_ns;
+    uint64_t arrived_ns;   /* when its newest AUDIO came; last_audio_ns goes on while a song sent ahead plays */
     bool have_lag;         /* revision 1.9: the lag estimate (SPEC 10.3), DAC latency included */
     int32_t lag_ns;
     uint32_t slips;

@@ -359,7 +359,7 @@ static void publish(int64_t delay)
     s->drop_short = p.drop_short;
     s->packets = p.packets;
     s->bytes = p.bytes;
-    s->last_audio_ns = p.last_audio_ns;
+    s->last_audio_ns = s->arrived_ns = p.last_audio_ns;
     s->ended = !p.cfg.accepting && !p.running;
     if (rx.ring.song) ahead_snap(s, delay);
     s->have_lag = p.running && p.sync.have;
